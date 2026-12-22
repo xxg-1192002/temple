@@ -32,7 +32,7 @@ jobs:
           msystem: UCRT64
           update: true
           install: >-
-            git make pkg-config nasm yasm python
+            git make pkg-config nasm python
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-SDL2
             mingw-w64-ucrt-x86_64-openssl

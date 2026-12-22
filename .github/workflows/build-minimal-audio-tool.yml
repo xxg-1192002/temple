@@ -85,8 +85,9 @@ jobs:
             --extra-ldflags="-static" \
             --disable-everything --disable-doc --disable-debug --disable-autodetect \
             --enable-ffmpeg --disable-ffprobe --enable-ffplay --enable-sdl2 \
+            --enable-swscale --enable-avfilter \
             --enable-schannel \
-            --disable-avdevice --disable-swscale --disable-postproc \
+            --disable-avdevice --disable-postproc \
             --enable-protocol=file,pipe,http,https,tls \
             --enable-demuxer=mp3,flac,aac,ogg,wav,mov,image2,mjpeg,png_pipe \
             --enable-muxer=mp3,flac,ogg,wav,mp4,ipod,adts,image2,mjpeg \

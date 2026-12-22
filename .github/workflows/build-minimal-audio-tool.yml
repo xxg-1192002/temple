@@ -80,6 +80,7 @@ jobs:
         run: |
           ./configure \
             --prefix=$PWD/dist \
+            --pkg-config-flags="--static" \
             --enable-static --disable-shared \
             --extra-ldflags="-static" \
             --disable-everything --disable-doc --disable-debug --disable-autodetect \

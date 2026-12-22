@@ -35,11 +35,11 @@ jobs:
             git make pkg-config nasm yasm python
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-openssl
 
       - name: 拉取 FFmpeg 7.1 源码
         run: |
-          HOST="https://github.com"
-          git clone --depth 1 --branch n7.1 "$HOST/FFmpeg/FFmpeg.git" ffmpeg
+          git clone --depth 1 --branch n7.1 https://github.com ffmpeg
 
       - name: 改造 ffplay.c (强制纯音频无窗口 + Stdin/Stdout 控制)
         working-directory: ./ffmpeg
@@ -86,6 +86,7 @@ jobs:
             --extra-ldflags="-static" \
             --disable-everything --disable-doc --disable-debug --disable-autodetect \
             --enable-ffmpeg --disable-ffprobe --enable-ffplay --enable-sdl2 \
+            --enable-openssl \
             --disable-avdevice --disable-swscale --disable-postproc \
             --enable-protocol=file,pipe,http,https,tls \
             --enable-demuxer=mp3,flac,aac,ogg,wav,mov,image2,mjpeg,png_pipe \
@@ -104,84 +105,3 @@ jobs:
           path: |
             ffmpeg/dist/bin/ffplay.exe
             ffmpeg/dist/bin/ffmpeg.exe
-
-  # ==========================================
-  # 任务 2：macOS 极简版
-  # ==========================================
-  build-macos:
-    runs-on: macos-latest
-    steps:
-      - name: 安装依赖
-        run: brew install nasm pkg-config sdl2
-
-      - name: 拉取 FFmpeg 7.1 源码
-        run: |
-          HOST="https://github.com"
-          git clone --depth 1 --branch n7.1 "$HOST/FFmpeg/FFmpeg.git" ffmpeg
-
-      - name: 改造 ffplay.c
-        working-directory: ./ffmpeg
-        run: |
-          cat << 'EOF' > patch_ffplay.py
-          with open("fftools/ffplay.c", "r", encoding="utf-8") as f:
-              code = f.read()
-
-          code = code.replace("static int video_disable;", "static int video_disable = 1;")
-          code = code.replace("static int display_disable;", "static int display_disable = 1;")
-          code = code.replace("flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;", "flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;")
-
-          stdin_thread = """
-          static int stdin_ctrl_thread(void *arg) {
-              VideoState *is = (VideoState *)arg;
-              char buf[256];
-              setvbuf(stdout, NULL, _IONBF, 0);
-              while (fgets(buf, sizeof(buf), stdin)) {
-                  if (strncmp(buf, "pause", 5) == 0) toggle_pause(is);
-                  else if (strncmp(buf, "seek ", 5) == 0) stream_seek(is, (int64_t)(atof(buf + 5) * AV_TIME_BASE), 0, 0);
-                  else if (strncmp(buf, "vol ", 4) == 0) is->audio_volume = av_clip(atoi(buf + 4) * SDL_MIX_MAXVOLUME / 100, 0, SDL_MIX_MAXVOLUME);
-                  else if (strncmp(buf, "quit", 4) == 0) { do_exit(is); break; }
-              }
-              return 0;
-          }
-          """
-          code = code.replace("static int read_thread(void *arg)", stdin_thread + "\nstatic int read_thread(void *arg)")
-          code = code.replace('is->read_tid     = SDL_CreateThread(read_thread, "read_thread", is);',
-                              'is->read_tid = SDL_CreateThread(read_thread, "read_thread", is); SDL_CreateThread(stdin_ctrl_thread, "stdin_ctrl", is);')
-          code = code.replace("if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)",
-                              'static double last_print = 0; double now = av_gettime_relative() / 1000000.0; if (now - last_print > 0.2) { printf("{\\"time\\":%.2f}\\n", get_master_clock(is)); last_print = now; }\n    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)')
-
-          with open("fftools/ffplay.c", "w", encoding="utf-8") as f:
-              f.write(code)
-          EOF
-          python3 patch_ffplay.py
-
-      - name: 最小化裁剪并编译 (Windows 视频硬解 + 音视频元数据)
-        working-directory: ./ffmpeg
-        run: |
-          ./configure \
-            --prefix=$PWD/dist \
-            --disable-shared --enable-static \
-            --extra-ldflags="-static-libgcc -static-libstdc++" \
-            --disable-everything --disable-doc --disable-debug --disable-autodetect \
-            --enable-ffmpeg --disable-ffprobe --enable-ffplay --enable-sdl2 \
-            --disable-avdevice --disable-postproc \
-            --enable-protocol=file,pipe,http,https,tls \
-            --enable-demuxer=mov,matroska,mpegts,flv,mp3,flac,aac,ogg,wav,image2,mjpeg,png_pipe \
-            --enable-muxer=mp4,matroska,mov,mp3,flac,ogg,wav,ipod,adts,image2,mjpeg \
-            --enable-parser=h264,hevc,av1,vp9,mpegaudio,flac,aac,opus,vorbis,mjpeg,png \
-            --enable-decoder=h264,hevc,av1,vp9,mp3,flac,aac,vorbis,opus,pcm_s16le,pcm_s24le,pcm_f32le \
-            --enable-filter=scale,format,aresample,volume,anull \
-            --enable-d3d11va --enable-dxva2 \
-            --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,vp9_d3d11va \
-            --enable-hwaccel=h264_dxva2,hevc_dxva2,av1_dxva2,vp9_dxva2
-          make -j$(nproc)
-          make install
-          strip dist/bin/ffplay.exe dist/bin/ffmpeg.exe
-          # 自动拷贝运行所需的 SDL2.dll 等最小依赖到输出目录
-          ldd dist/bin/ffplay.exe | grep '/ucrt64/bin/' | awk '{print $3}' | xargs -I {} cp -v {} dist/bin/
-
-      - name: 打包上传 Windows 成品
-        uses: actions/upload-artifact@v4
-        with:
-          name: av-suite-windows-x64
-          path: ffmpeg/dist/bin/*

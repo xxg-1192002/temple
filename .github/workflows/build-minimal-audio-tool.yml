@@ -36,7 +36,7 @@ jobs:
 
       - name: 拉取 FFmpeg 7.1 源码
         run: |
-          REPO_URL="https://github.com"
+          REPO_URL="https://github.com/FFmpeg/FFmpeg.git"
           git clone --depth 1 --branch n7.1 "$REPO_URL" ffmpeg
 
       - name: 改造 ffplay.c (强制纯音频无窗口 + Stdin/Stdout 控制)

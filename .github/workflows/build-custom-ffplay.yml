@@ -24,7 +24,7 @@ jobs:
             mingw-w64-x86_64-SDL2
 
       - name: 拉取 FFmpeg 7.1 源码
-        run: git clone --depth 1 --branch n7.1 https://ffmpeg.org ffmpeg
+        run: git clone --depth 1 --branch n7.1 https://ffmpeg.org/FFmpeg/FFmpeg.git ffmpeg
 
       - name: 自动改造 ffplay.c (屏蔽 SDL 按键 + 注入 Stdin/Stdout 控制)
         working-directory: ./ffmpeg

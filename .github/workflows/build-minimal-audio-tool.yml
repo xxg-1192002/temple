@@ -18,7 +18,7 @@ on:
 # ==========================================
 jobs:
   # ==========================================
-  # 任务 1：Windows 极简版 (ffplay.exe + ffmpeg.exe)
+  # 任务 1：Windows 极简版 (UCRT64 环境)
   # ==========================================
   build-windows:
     runs-on: windows-latest
@@ -26,32 +26,32 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - name: 初始化 MSYS2 编译环境
+      - name: 初始化 MSYS2 UCRT64 编译环境
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            git make pkg-config nasm yasm
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-SDL2
+            git make pkg-config nasm yasm python
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-SDL2
 
       - name: 拉取 FFmpeg 7.1 源码
-        run: git clone --depth 1 --branch n7.1 https://ffmpeg.org/FFmpeg/FFmpeg.git ffmpeg
+        run: |
+          HOST="https://github.com"
+          git clone --depth 1 --branch n7.1 "$HOST/FFmpeg/FFmpeg.git" ffmpeg
 
       - name: 改造 ffplay.c (强制纯音频无窗口 + Stdin/Stdout 控制)
         working-directory: ./ffmpeg
         run: |
-          python3 -c '
+          cat << 'EOF' > patch_ffplay.py
           with open("fftools/ffplay.c", "r", encoding="utf-8") as f:
               code = f.read()
 
-          # 1. 源码级强制关闭视频流与窗口，仅初始化音频子系统
           code = code.replace("static int video_disable;", "static int video_disable = 1;")
           code = code.replace("static int display_disable;", "static int display_disable = 1;")
           code = code.replace("flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;", "flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;")
 
-          # 2. 注入 Stdin 指令读取线程 (pause / seek / vol / quit)
           stdin_thread = """
           static int stdin_ctrl_thread(void *arg) {
               VideoState *is = (VideoState *)arg;
@@ -67,16 +67,15 @@ jobs:
           }
           """
           code = code.replace("static int read_thread(void *arg)", stdin_thread + "\nstatic int read_thread(void *arg)")
-          code = code.replace("is->read_tid     = SDL_CreateThread(read_thread, \"read_thread\", is);",
-                              "is->read_tid = SDL_CreateThread(read_thread, \"read_thread\", is); SDL_CreateThread(stdin_ctrl_thread, \"stdin_ctrl\", is);")
-
-          # 3. 每 0.2 秒向 Stdout 输出 JSON 播放进度 (用于歌词同步)
+          code = code.replace('is->read_tid     = SDL_CreateThread(read_thread, "read_thread", is);',
+                              'is->read_tid = SDL_CreateThread(read_thread, "read_thread", is); SDL_CreateThread(stdin_ctrl_thread, "stdin_ctrl", is);')
           code = code.replace("if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)",
-                              "static double last_print = 0; double now = av_gettime_relative() / 1000000.0; if (now - last_print > 0.2) { printf(\"{\\\"time\\\":%.2f}\\n\", get_master_clock(is)); last_print = now; }\n    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)")
+                              'static double last_print = 0; double now = av_gettime_relative() / 1000000.0; if (now - last_print > 0.2) { printf("{\\"time\\":%.2f}\\n", get_master_clock(is)); last_print = now; }\n    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)')
 
           with open("fftools/ffplay.c", "w", encoding="utf-8") as f:
               f.write(code)
-          '
+          EOF
+          python3 patch_ffplay.py
 
       - name: 最小化裁剪并静态编译
         working-directory: ./ffmpeg
@@ -107,7 +106,7 @@ jobs:
             ffmpeg/dist/bin/ffmpeg.exe
 
   # ==========================================
-  # 任务 2：macOS 极简版 (ffplay + ffmpeg)
+  # 任务 2：macOS 极简版
   # ==========================================
   build-macos:
     runs-on: macos-latest
@@ -116,17 +115,21 @@ jobs:
         run: brew install nasm pkg-config sdl2
 
       - name: 拉取 FFmpeg 7.1 源码
-        run: git clone --depth 1 --branch n7.1 https://ffmpeg.org ffmpeg
+        run: |
+          HOST="https://github.com"
+          git clone --depth 1 --branch n7.1 "$HOST/FFmpeg/FFmpeg.git" ffmpeg
 
       - name: 改造 ffplay.c
         working-directory: ./ffmpeg
         run: |
-          python3 -c '
+          cat << 'EOF' > patch_ffplay.py
           with open("fftools/ffplay.c", "r", encoding="utf-8") as f:
               code = f.read()
+
           code = code.replace("static int video_disable;", "static int video_disable = 1;")
           code = code.replace("static int display_disable;", "static int display_disable = 1;")
           code = code.replace("flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;", "flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;")
+
           stdin_thread = """
           static int stdin_ctrl_thread(void *arg) {
               VideoState *is = (VideoState *)arg;
@@ -142,13 +145,15 @@ jobs:
           }
           """
           code = code.replace("static int read_thread(void *arg)", stdin_thread + "\nstatic int read_thread(void *arg)")
-          code = code.replace("is->read_tid     = SDL_CreateThread(read_thread, \"read_thread\", is);",
-                              "is->read_tid = SDL_CreateThread(read_thread, \"read_thread\", is); SDL_CreateThread(stdin_ctrl_thread, \"stdin_ctrl\", is);")
+          code = code.replace('is->read_tid     = SDL_CreateThread(read_thread, "read_thread", is);',
+                              'is->read_tid = SDL_CreateThread(read_thread, "read_thread", is); SDL_CreateThread(stdin_ctrl_thread, "stdin_ctrl", is);')
           code = code.replace("if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)",
-                              "static double last_print = 0; double now = av_gettime_relative() / 1000000.0; if (now - last_print > 0.2) { printf(\"{\\\"time\\\":%.2f}\\n\", get_master_clock(is)); last_print = now; }\n    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)")
+                              'static double last_print = 0; double now = av_gettime_relative() / 1000000.0; if (now - last_print > 0.2) { printf("{\\"time\\":%.2f}\\n", get_master_clock(is)); last_print = now; }\n    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)')
+
           with open("fftools/ffplay.c", "w", encoding="utf-8") as f:
               f.write(code)
-          '
+          EOF
+          python3 patch_ffplay.py
 
       - name: 最小化裁剪并编译
         working-directory: ./ffmpeg

@@ -155,28 +155,33 @@ jobs:
           EOF
           python3 patch_ffplay.py
 
-      - name: 最小化裁剪并编译
+      - name: 最小化裁剪并编译 (Windows 视频硬解 + 音视频元数据)
         working-directory: ./ffmpeg
         run: |
           ./configure \
             --prefix=$PWD/dist \
-            --disable-everything --disable-doc --disable-debug \
+            --disable-shared --enable-static \
+            --extra-ldflags="-static-libgcc -static-libstdc++" \
+            --disable-everything --disable-doc --disable-debug --disable-autodetect \
             --enable-ffmpeg --disable-ffprobe --enable-ffplay --enable-sdl2 \
-            --disable-avdevice --disable-swscale --disable-postproc \
-            --enable-protocol=file,pipe,http,https,securetransport \
-            --enable-demuxer=mp3,flac,aac,ogg,wav,mov,image2,mjpeg,png_pipe \
-            --enable-muxer=mp3,flac,ogg,wav,mp4,ipod,adts,image2,mjpeg \
-            --enable-parser=mpegaudio,flac,aac,opus,vorbis,mjpeg,png \
-            --enable-decoder=mp3,flac,aac,vorbis,opus,pcm_s16le,pcm_s24le,pcm_f32le \
-            --enable-filter=aresample,volume,anull
-          make -j$(sysctl -n hw.ncpu)
+            --disable-avdevice --disable-postproc \
+            --enable-protocol=file,pipe,http,https,tls \
+            --enable-demuxer=mov,matroska,mpegts,flv,mp3,flac,aac,ogg,wav,image2,mjpeg,png_pipe \
+            --enable-muxer=mp4,matroska,mov,mp3,flac,ogg,wav,ipod,adts,image2,mjpeg \
+            --enable-parser=h264,hevc,av1,vp9,mpegaudio,flac,aac,opus,vorbis,mjpeg,png \
+            --enable-decoder=h264,hevc,av1,vp9,mp3,flac,aac,vorbis,opus,pcm_s16le,pcm_s24le,pcm_f32le \
+            --enable-filter=scale,format,aresample,volume,anull \
+            --enable-d3d11va --enable-dxva2 \
+            --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,vp9_d3d11va \
+            --enable-hwaccel=h264_dxva2,hevc_dxva2,av1_dxva2,vp9_dxva2
+          make -j$(nproc)
           make install
-          strip dist/bin/ffplay dist/bin/ffmpeg
+          strip dist/bin/ffplay.exe dist/bin/ffmpeg.exe
+          # 自动拷贝运行所需的 SDL2.dll 等最小依赖到输出目录
+          ldd dist/bin/ffplay.exe | grep '/ucrt64/bin/' | awk '{print $3}' | xargs -I {} cp -v {} dist/bin/
 
-      - name: 打包上传 macOS 成品
+      - name: 打包上传 Windows 成品
         uses: actions/upload-artifact@v4
         with:
-          name: minimal-audio-tool-macos
-          path: |
-            ffmpeg/dist/bin/ffplay
-            ffmpeg/dist/bin/ffmpeg
+          name: av-suite-windows-x64
+          path: ffmpeg/dist/bin/*

@@ -1,0 +1,177 @@
+name: Build Minimal Audio Player & Metadata Tool
+
+on:
+  workflow_dispatch:
+# ==========================================
+# • 启动命令：./ffplay -autoexit song.flac（纯后台出声，播完自动退出）。
+# • Go 控制指令（写入 Stdin）：
+# 	• pause\n：暂停 / 恢复播放
+# 	• seek 65.5\n：跳转到第 65.5 秒
+# 	• vol 80\n：设置音量为 80%（0~100）
+# 	• quit\n：立即停止并退出
+# • Go 获取进度（读取 Stdout）：每 0.2 秒自动收到一行 {"time":12.40}
+# 
+# 修改歌名、歌手、专辑与内嵌歌词
+# ./ffmpeg -y -i input.mp3 -c copy -id3v2_version 3  -metadata title="歌名" -metadata artist="歌手" -metadata album="专辑"  -metadata lyrics="[00:01.00] 歌词内容..."  output.mp3
+# 同时替换或写入专辑封面（JPG/PNG）
+# ./ffmpeg -y -i input.mp3 -i cover.jpg -map 0:a -map 1:v -c copy -id3v2_version 3 -metadata:s:v title="Album cover" -metadata:s:v comment="Cover (front)" -metadata title="歌名" output.mp3
+# ==========================================
+jobs:
+  # ==========================================
+  # 任务 1：Windows 极简版 (ffplay.exe + ffmpeg.exe)
+  # ==========================================
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: 初始化 MSYS2 编译环境
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git make pkg-config nasm yasm
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-SDL2
+
+      - name: 拉取 FFmpeg 7.1 源码
+        run: git clone --depth 1 --branch n7.1 https://ffmpeg.org ffmpeg
+
+      - name: 改造 ffplay.c (强制纯音频无窗口 + Stdin/Stdout 控制)
+        working-directory: ./ffmpeg
+        run: |
+          python3 -c '
+          with open("fftools/ffplay.c", "r", encoding="utf-8") as f:
+              code = f.read()
+
+          # 1. 源码级强制关闭视频流与窗口，仅初始化音频子系统
+          code = code.replace("static int video_disable;", "static int video_disable = 1;")
+          code = code.replace("static int display_disable;", "static int display_disable = 1;")
+          code = code.replace("flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;", "flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;")
+
+          # 2. 注入 Stdin 指令读取线程 (pause / seek / vol / quit)
+          stdin_thread = """
+          static int stdin_ctrl_thread(void *arg) {
+              VideoState *is = (VideoState *)arg;
+              char buf[256];
+              setvbuf(stdout, NULL, _IONBF, 0);
+              while (fgets(buf, sizeof(buf), stdin)) {
+                  if (strncmp(buf, "pause", 5) == 0) toggle_pause(is);
+                  else if (strncmp(buf, "seek ", 5) == 0) stream_seek(is, (int64_t)(atof(buf + 5) * AV_TIME_BASE), 0, 0);
+                  else if (strncmp(buf, "vol ", 4) == 0) is->audio_volume = av_clip(atoi(buf + 4) * SDL_MIX_MAXVOLUME / 100, 0, SDL_MIX_MAXVOLUME);
+                  else if (strncmp(buf, "quit", 4) == 0) { do_exit(is); break; }
+              }
+              return 0;
+          }
+          """
+          code = code.replace("static int read_thread(void *arg)", stdin_thread + "\nstatic int read_thread(void *arg)")
+          code = code.replace("is->read_tid     = SDL_CreateThread(read_thread, \"read_thread\", is);",
+                              "is->read_tid = SDL_CreateThread(read_thread, \"read_thread\", is); SDL_CreateThread(stdin_ctrl_thread, \"stdin_ctrl\", is);")
+
+          # 3. 每 0.2 秒向 Stdout 输出 JSON 播放进度 (用于歌词同步)
+          code = code.replace("if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)",
+                              "static double last_print = 0; double now = av_gettime_relative() / 1000000.0; if (now - last_print > 0.2) { printf(\"{\\\"time\\\":%.2f}\\n\", get_master_clock(is)); last_print = now; }\n    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)")
+
+          with open("fftools/ffplay.c", "w", encoding="utf-8") as f:
+              f.write(code)
+          '
+
+      - name: 最小化裁剪并静态编译
+        working-directory: ./ffmpeg
+        run: |
+          ./configure \
+            --prefix=$PWD/dist \
+            --enable-static --disable-shared \
+            --extra-ldflags="-static" \
+            --disable-everything --disable-doc --disable-debug --disable-autodetect \
+            --enable-ffmpeg --disable-ffprobe --enable-ffplay --enable-sdl2 \
+            --disable-avdevice --disable-swscale --disable-postproc \
+            --enable-protocol=file,pipe,http,https,tls \
+            --enable-demuxer=mp3,flac,aac,ogg,wav,mov,image2,mjpeg,png_pipe \
+            --enable-muxer=mp3,flac,ogg,wav,mp4,ipod,adts,image2,mjpeg \
+            --enable-parser=mpegaudio,flac,aac,opus,vorbis,mjpeg,png \
+            --enable-decoder=mp3,flac,aac,vorbis,opus,pcm_s16le,pcm_s24le,pcm_f32le \
+            --enable-filter=aresample,volume,anull
+          make -j$(nproc)
+          make install
+          strip dist/bin/ffplay.exe dist/bin/ffmpeg.exe
+
+      - name: 打包上传 Windows 成品
+        uses: actions/upload-artifact@v4
+        with:
+          name: minimal-audio-tool-windows-x64
+          path: |
+            ffmpeg/dist/bin/ffplay.exe
+            ffmpeg/dist/bin/ffmpeg.exe
+
+  # ==========================================
+  # 任务 2：macOS 极简版 (ffplay + ffmpeg)
+  # ==========================================
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: 安装依赖
+        run: brew install nasm pkg-config sdl2
+
+      - name: 拉取 FFmpeg 7.1 源码
+        run: git clone --depth 1 --branch n7.1 https://ffmpeg.org ffmpeg
+
+      - name: 改造 ffplay.c
+        working-directory: ./ffmpeg
+        run: |
+          python3 -c '
+          with open("fftools/ffplay.c", "r", encoding="utf-8") as f:
+              code = f.read()
+          code = code.replace("static int video_disable;", "static int video_disable = 1;")
+          code = code.replace("static int display_disable;", "static int display_disable = 1;")
+          code = code.replace("flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;", "flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;")
+          stdin_thread = """
+          static int stdin_ctrl_thread(void *arg) {
+              VideoState *is = (VideoState *)arg;
+              char buf[256];
+              setvbuf(stdout, NULL, _IONBF, 0);
+              while (fgets(buf, sizeof(buf), stdin)) {
+                  if (strncmp(buf, "pause", 5) == 0) toggle_pause(is);
+                  else if (strncmp(buf, "seek ", 5) == 0) stream_seek(is, (int64_t)(atof(buf + 5) * AV_TIME_BASE), 0, 0);
+                  else if (strncmp(buf, "vol ", 4) == 0) is->audio_volume = av_clip(atoi(buf + 4) * SDL_MIX_MAXVOLUME / 100, 0, SDL_MIX_MAXVOLUME);
+                  else if (strncmp(buf, "quit", 4) == 0) { do_exit(is); break; }
+              }
+              return 0;
+          }
+          """
+          code = code.replace("static int read_thread(void *arg)", stdin_thread + "\nstatic int read_thread(void *arg)")
+          code = code.replace("is->read_tid     = SDL_CreateThread(read_thread, \"read_thread\", is);",
+                              "is->read_tid = SDL_CreateThread(read_thread, \"read_thread\", is); SDL_CreateThread(stdin_ctrl_thread, \"stdin_ctrl\", is);")
+          code = code.replace("if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)",
+                              "static double last_print = 0; double now = av_gettime_relative() / 1000000.0; if (now - last_print > 0.2) { printf(\"{\\\"time\\\":%.2f}\\n\", get_master_clock(is)); last_print = now; }\n    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)")
+          with open("fftools/ffplay.c", "w", encoding="utf-8") as f:
+              f.write(code)
+          '
+
+      - name: 最小化裁剪并编译
+        working-directory: ./ffmpeg
+        run: |
+          ./configure \
+            --prefix=$PWD/dist \
+            --disable-everything --disable-doc --disable-debug \
+            --enable-ffmpeg --disable-ffprobe --enable-ffplay --enable-sdl2 \
+            --disable-avdevice --disable-swscale --disable-postproc \
+            --enable-protocol=file,pipe,http,https,securetransport \
+            --enable-demuxer=mp3,flac,aac,ogg,wav,mov,image2,mjpeg,png_pipe \
+            --enable-muxer=mp3,flac,ogg,wav,mp4,ipod,adts,image2,mjpeg \
+            --enable-parser=mpegaudio,flac,aac,opus,vorbis,mjpeg,png \
+            --enable-decoder=mp3,flac,aac,vorbis,opus,pcm_s16le,pcm_s24le,pcm_f32le \
+            --enable-filter=aresample,volume,anull
+          make -j$(sysctl -n hw.ncpu)
+          make install
+          strip dist/bin/ffplay dist/bin/ffmpeg
+
+      - name: 打包上传 macOS 成品
+        uses: actions/upload-artifact@v4
+        with:
+          name: minimal-audio-tool-macos
+          path: |
+            ffmpeg/dist/bin/ffplay
+            ffmpeg/dist/bin/ffmpeg

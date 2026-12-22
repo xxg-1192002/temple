@@ -2,7 +2,12 @@ name: Build Custom Stdio FFplay (HWAccel + Video)
 
 on:
   workflow_dispatch: # 允许在 GitHub 网页端手动一键触发
-
+# ==========================================
+# Windows 下开启 D3D11 硬解:./ffplay.exe -hwaccel d3d11va -autoexit video.mp4
+# macOS 下开启 VideoToolbox 硬解:  ./ffplay -hwaccel videotoolbox -autoexit video.mp4
+# 纯后台播放音乐（不弹窗）./ffplay -nodisp -vn -autoexit song.mp3
+# Go 控制方式：往 cmd.StdinPipe() 写入 "pause\n"、"seek 30\n"、"vol 80\n" 或 "quit\n"；同时从 cmd.StdoutPipe() 逐行读取 {"time":12.40} 实时驱动你的歌词或进度条
+# ==========================================
 jobs:
   # ==========================================
   # 任务 1：云端编译 Windows 版 (D3D11VA/DXVA2 硬解)

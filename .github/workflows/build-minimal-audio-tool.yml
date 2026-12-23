@@ -99,7 +99,7 @@ jobs:
               while (fgets(buf, sizeof(buf), stdin)) {
                   buf[strcspn(buf, "\r\n")] = 0;
                   if (buf[0] == '\0') continue;
-
+          
                   SDL_LockMutex(g_state_mutex);
                   if (strncmp(buf, "load ", 5) == 0) {
                       strncpy(g_next_file, buf + 5, sizeof(g_next_file) - 1);
@@ -125,15 +125,25 @@ jobs:
               }
               return 0;
           }
-
+          
           static int read_thread(void *arg)"""
+          
+          # 修正：用 $ 和 $ 匹配字面量括号，兼容任意空格/缩进
           code, n2 = re.subn(
-              r"static\s+int\s+read_thread\s*$\s*void\s*\*\s*arg\s*$",
-              lambda m: stdin_thread, 
-              code, 
+              r"static\s+int\s+read_thread\s*$[^)]*$",
+              lambda m: stdin_thread,
+              code,
               count=1
           )
+          
+          # 新增调试输出：如果匹配失败，打印上下文直接排查
+          if n2 != 1:
+              print("DEBUG: read_thread 匹配失败，打印附近源码片段：")
+              idx = code.find("read_thread")
+              print(code[idx-300:idx+500])
+          
           assert n2 == 1, "Failed to patch read_thread"
+
 
           # 4. 进度输出与播放结束事件通知
           progress_hook = r"""    static double last_print = 0;

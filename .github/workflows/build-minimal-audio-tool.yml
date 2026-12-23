@@ -58,7 +58,9 @@ jobs:
         run: |
           cat << 'EOF' > patch_ffplay.py
           import re
-
+          import sys
+          sys.stdout.reconfigure(encoding='utf-8')
+          
           with open("fftools/ffplay.c", "r", encoding="utf-8") as f:
               code = f.read()
 
@@ -125,7 +127,7 @@ jobs:
           }
 
           static int read_thread(void *arg)"""
-          code, n2 = re.subn(r"static int read_thread\(void \*arg\)", lambda m: stdin_thread, code, count=1)
+          code, n2 = re.subn(r"static\s+int\s+read_thread\s*$\s*void\s*\*\s*arg\s*$", lambda m: stdin_thread, code, count=1)
           assert n2 == 1, "Failed to patch read_thread"
 
           # 4. 进度输出与播放结束事件通知
@@ -219,8 +221,11 @@ jobs:
             --enable-ffmpeg --disable-ffprobe --enable-ffplay --enable-sdl2 \
             --enable-swscale --enable-avfilter \
             --enable-schannel \
+            --enable-swresample \
+            --enable-resample \
+            --extra-cflags="-O2" \
             --disable-avdevice --disable-postproc \
-            --enable-protocol=file,pipe,http,https,tls \
+            --enable-protocol=file,pipe \
             --enable-demuxer=mp3,flac,aac,ogg,wav,mov,image2,mjpeg,png_pipe \
             --enable-muxer=mp3,flac,ogg,wav,mp4,ipod,adts,image2,mjpeg \
             --enable-parser=mpegaudio,flac,aac,opus,vorbis,mjpeg,png \
@@ -228,7 +233,10 @@ jobs:
             --enable-filter=aresample,volume,anull
           make -j$(nproc)
           make install
-          strip dist/bin/ffplay.exe dist/bin/ffmpeg.exe
+          strip dist/bin/ffplay.exe dist/bin/ffmpeg.exe  
+          ./dist/bin/ffplay.exe -version
+          ./dist/bin/ffmpeg.exe -version
+          echo "✅ 编译产物验证通过"
 
       - name: 打包上传 Windows 成品
         uses: actions/upload-artifact@v4

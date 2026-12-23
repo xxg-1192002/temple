@@ -2,16 +2,30 @@ name: Build Minimal Audio Player & Metadata Tool
 
 on:
   workflow_dispatch:
-# ==========================================
-# • 启动命令：./ffplay -autoexit song.flac（纯后台出声，播完自动退出）。
-# • Go 控制指令（写入 Stdin）：
-# 	• pause\n：暂停 / 恢复播放
-# 	• seek 65.5\n：跳转到第 65.5 秒
-# 	• vol 80\n：设置音量为 80%（0~100）
-# 	• quit\n：立即停止并退出
-# • Go 获取进度（读取 Stdout）：每 0.2 秒自动收到一行 {"time":12.40}
-# 
+# ========================================
+# 启动方式（支持“冷启动待命”或“带首曲启动”）
+# ========================================
+# • 待命模式启动（推荐，软件启动时直接拉起后台进程，不播任何歌）：
+# ./ffplay.exe -f lavfi -i anullsrc 并不需要，你可以直接传入一个占位参数或修改源码允许空参启动。最简单的做法是带第一首歌启动：./ffplay.exe song1.flac（注意：不要再加 -autoexit，因为单进程模式下播完不会退出进程，而是触发 eof 事件并进入待命状态）。
+# ========================================
+# Go 写入 Stdin 的指令集
+# ========================================
+# • load D:\Music\song2.mp3\n：立即切歌。打断当前播放、释放旧文件句柄并加载新歌曲（支持本地路径和 http/https 链接，路径包含空格也无需加引号，直接跟在 load  后面即可）。
+# • pause\n：暂停 / 恢复播放。
+# • seek 45.0\n：跳转到第 45.0 秒。
+# • vol 75\n：设置全局音量（0~100），切歌后会自动继承该音量，无需重新发送。
+# • quit\n：彻底退出 ffplay.exe 进程。
+# ========================================
+# Go 读取 Stdout 的 JSON 事件流
+# ========================================
+# 除了原有的进度输出，新增了三个生命周期事件，Go 端只需监听 eof 即可自动发送下一首 load 指令实现无缝连播：
+# • 加载成功：{"event":"loaded","file":"D:\Music\song2.mp3"}
+# • 播放进度（暂停时不再刷屏）：{"time":12.40}
+# • 自然播完（Go 收到后立刻发 load 下一首）：{"event":"eof"}
+# • 文件损坏或路径错误：{"event":"error","file":"..."}
+# ========================================
 # 修改歌名、歌手、专辑与内嵌歌词
+# ========================================
 # ./ffmpeg -y -i input.mp3 -c copy -id3v2_version 3  -metadata title="歌名" -metadata artist="歌手" -metadata album="专辑"  -metadata lyrics="[00:01.00] 歌词内容..."  output.mp3
 # 同时替换或写入专辑封面（JPG/PNG）
 # ./ffmpeg -y -i input.mp3 -i cover.jpg -map 0:a -map 1:v -c copy -id3v2_version 3 -metadata:s:v title="Album cover" -metadata:s:v comment="Cover (front)" -metadata title="歌名" output.mp3
@@ -39,36 +53,155 @@ jobs:
           REPO_URL="https://github.com/FFmpeg/FFmpeg.git"
           git clone --depth 1 --branch n7.1 "$REPO_URL" ffmpeg
 
-      - name: 改造 ffplay.c (强制纯音频无窗口 + Stdin/Stdout 控制)
+      - name: 改造 ffplay.c (纯音频 + Stdin控制 + 单进程热切歌)
         working-directory: ./ffmpeg
         run: |
           cat << 'EOF' > patch_ffplay.py
           with open("fftools/ffplay.c", "r", encoding="utf-8") as f:
               code = f.read()
 
+          # 1. 禁用视频与窗口渲染，仅初始化音频与定时器
           code = code.replace("static int video_disable;", "static int video_disable = 1;")
           code = code.replace("static int display_disable;", "static int display_disable = 1;")
           code = code.replace("flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;", "flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;")
 
-          stdin_thread = """
+          # 2. 注入全局状态变量与独立 Stdin 控制线程
+          global_ctrl = """
+          static VideoState *g_cur_is = NULL;
+          static SDL_mutex *g_state_mutex = NULL;
+          static char g_next_file[4096] = {0};
+          static int g_global_volume = SDL_MIX_MAXVOLUME;
+          static int g_quit_all = 0;
+
           static int stdin_ctrl_thread(void *arg) {
-              VideoState *is = (VideoState *)arg;
-              char buf[256];
+              char buf[4096];
               setvbuf(stdout, NULL, _IONBF, 0);
               while (fgets(buf, sizeof(buf), stdin)) {
-                  if (strncmp(buf, "pause", 5) == 0) toggle_pause(is);
-                  else if (strncmp(buf, "seek ", 5) == 0) stream_seek(is, (int64_t)(atof(buf + 5) * AV_TIME_BASE), 0, 0);
-                  else if (strncmp(buf, "vol ", 4) == 0) is->audio_volume = av_clip(atoi(buf + 4) * SDL_MIX_MAXVOLUME / 100, 0, SDL_MIX_MAXVOLUME);
-                  else if (strncmp(buf, "quit", 4) == 0) { do_exit(is); break; }
+                  buf[strcspn(buf, "\\r\\n")] = 0;
+                  if (buf[0] == '\\0') continue;
+
+                  SDL_LockMutex(g_state_mutex);
+                  if (strncmp(buf, "load ", 5) == 0) {
+                      strncpy(g_next_file, buf + 5, sizeof(g_next_file) - 1);
+                      g_next_file[sizeof(g_next_file) - 1] = '\\0';
+                      if (g_cur_is) {
+                          g_cur_is->abort_request = 1;
+                      }
+                  } else if (strncmp(buf, "pause", 5) == 0) {
+                      if (g_cur_is) toggle_pause(g_cur_is);
+                  } else if (strncmp(buf, "seek ", 5) == 0) {
+                      if (g_cur_is) stream_seek(g_cur_is, (int64_t)(atof(buf + 5) * AV_TIME_BASE), 0, 0);
+                  } else if (strncmp(buf, "vol ", 4) == 0) {
+                      g_global_volume = av_clip(atoi(buf + 4) * SDL_MIX_MAXVOLUME / 100, 0, SDL_MIX_MAXVOLUME);
+                      if (g_cur_is) g_cur_is->audio_volume = g_global_volume;
+                  } else if (strncmp(buf, "quit", 4) == 0) {
+                      g_quit_all = 1;
+                      g_next_file[0] = '\\0';
+                      if (g_cur_is) g_cur_is->abort_request = 1;
+                      SDL_UnlockMutex(g_state_mutex);
+                      break;
+                  }
+                  SDL_UnlockMutex(g_state_mutex);
               }
               return 0;
           }
           """
-          code = code.replace("static int read_thread(void *arg)", stdin_thread + "\nstatic int read_thread(void *arg)")
-          code = code.replace('is->read_tid     = SDL_CreateThread(read_thread, "read_thread", is);',
-                              'is->read_tid = SDL_CreateThread(read_thread, "read_thread", is); SDL_CreateThread(stdin_ctrl_thread, "stdin_ctrl", is);')
+          code = code.replace("static int read_thread(void *arg)", global_ctrl + "\nstatic int read_thread(void *arg)")
+
+          # 3. 改造 do_exit：不再直接调用 exit(0)，而是安全销毁当前流并返回 main 循环
+          old_do_exit = """static void do_exit(VideoState *is)
+          {
+              if (is) {
+                  stream_close(is);
+              }"""
+          new_do_exit = """static void do_exit(VideoState *is)
+          {
+              SDL_LockMutex(g_state_mutex);
+              g_cur_is = NULL;
+              SDL_UnlockMutex(g_state_mutex);
+              if (is) {
+                  stream_close(is);
+              }
+              return;"""
+          assert old_do_exit in code, "Failed to find do_exit"
+          code = code.replace(old_do_exit, new_do_exit)
+
+          # 4. 进度输出与播放结束事件通知（增加 eof 通知方便 Go 端自动连播）
+          progress_hook = """
+              static double last_print = 0;
+              double now = av_gettime_relative() / 1000000.0;
+              if (!is->paused && now - last_print > 0.2) {
+                  printf("{\\"time\\":%.2f}\\n", get_master_clock(is));
+                  last_print = now;
+              }
+              if (is->abort_request) {
+                  do_exit(is);
+                  return;
+              }
+              if (is->eof && is->audioq.nb_packets == 0 && !is->auddec.pkt_pending) {
+                  printf("{\\"event\\":\\"eof\\"}\\n");
+                  do_exit(is);
+                  return;
+              }
+          """
           code = code.replace("if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)",
-                              'static double last_print = 0; double now = av_gettime_relative() / 1000000.0; if (now - last_print > 0.2) { printf("{\\"time\\":%.2f}\\n", get_master_clock(is)); last_print = now; }\n    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)')
+                              progress_hook + "\n    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)")
+
+          # 5. 改造 main() 入口：初始化全局控制线程，并建立单进程播放循环
+          old_main_open = """    is = stream_open(input_filename, file_iformat);
+              if (!is) {
+                  av_log(NULL, AV_LOG_FATAL, "Failed to initialize VideoState!\\n");
+                  do_exit(NULL);
+              }
+
+              event_loop(is);"""
+
+          new_main_open = """    g_state_mutex = SDL_CreateMutex();
+              SDL_CreateThread(stdin_ctrl_thread, "stdin_ctrl", NULL);
+
+              char current_file[4096] = {0};
+              if (input_filename) {
+                  strncpy(current_file, input_filename, sizeof(current_file) - 1);
+              }
+
+              while (!g_quit_all) {
+                  if (current_file[0] == '\\0') {
+                      SDL_Delay(20);
+                      SDL_LockMutex(g_state_mutex);
+                      if (g_next_file[0] != '\\0') {
+                          strcpy(current_file, g_next_file);
+                          g_next_file[0] = '\\0';
+                      }
+                      SDL_UnlockMutex(g_state_mutex);
+                      continue;
+                  }
+
+                  is = stream_open(current_file, file_iformat);
+                  if (!is) {
+                      printf("{\\"event\\":\\"error\\",\\"file\\":\\"%s\\"}\\n", current_file);
+                      current_file[0] = '\\0';
+                      continue;
+                  }
+
+                  SDL_LockMutex(g_state_mutex);
+                  is->audio_volume = g_global_volume;
+                  g_cur_is = is;
+                  SDL_UnlockMutex(g_state_mutex);
+
+                  printf("{\\"event\\":\\"loaded\\",\\"file\\":\\"%s\\"}\\n", current_file);
+                  event_loop(is);
+
+                  SDL_LockMutex(g_state_mutex);
+                  if (g_next_file[0] != '\\0') {
+                      strcpy(current_file, g_next_file);
+                      g_next_file[0] = '\\0';
+                  } else {
+                      current_file[0] = '\\0';
+                  }
+                  SDL_UnlockMutex(g_state_mutex);
+              }"""
+          assert old_main_open in code, "Failed to find main stream_open"
+          code = code.replace(old_main_open, new_main_open)
 
           with open("fftools/ffplay.c", "w", encoding="utf-8") as f:
               f.write(code)

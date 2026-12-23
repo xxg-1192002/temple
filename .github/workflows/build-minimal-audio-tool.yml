@@ -92,18 +92,19 @@ jobs:
           code, n1 = re.subn(do_exit_pattern, lambda m: do_exit_replacement, code, count=1)
           assert n1 == 1, "Failed to patch do_exit"
 
-          # 3. 注入独立 Stdin 控制线程
-          stdin_thread = r"""static int stdin_ctrl_thread(void *arg) {
+              # 3. 注入独立 Stdin 控制线程
+              # 定义要插入的新线程函数 + 原始 read_thread 声明
+              stdin_thread_code = """static int stdin_ctrl_thread(void *arg) {
               char buf[4096];
               setvbuf(stdout, NULL, _IONBF, 0);
               while (fgets(buf, sizeof(buf), stdin)) {
-                  buf[strcspn(buf, "\r\n")] = 0;
-                  if (buf[0] == '\0') continue;
+                  buf[strcspn(buf, "\\r\\n")] = 0;
+                  if (buf[0] == '\\0') continue;
           
                   SDL_LockMutex(g_state_mutex);
                   if (strncmp(buf, "load ", 5) == 0) {
                       strncpy(g_next_file, buf + 5, sizeof(g_next_file) - 1);
-                      g_next_file[sizeof(g_next_file) - 1] = '\0';
+                      g_next_file[sizeof(g_next_file) - 1] = '\\0';
                       if (g_cur_is) {
                           g_cur_is->abort_request = 1;
                       }
@@ -116,7 +117,7 @@ jobs:
                       if (g_cur_is) g_cur_is->audio_volume = g_global_volume;
                   } else if (strncmp(buf, "quit", 4) == 0) {
                       g_quit_all = 1;
-                      g_next_file[0] = '\0';
+                      g_next_file[0] = '\\0';
                       if (g_cur_is) g_cur_is->abort_request = 1;
                       SDL_UnlockMutex(g_state_mutex);
                       break;
@@ -126,24 +127,27 @@ jobs:
               return 0;
           }
           
+          /* Original read_thread definition starts here */
           static int read_thread(void *arg)"""
           
-          # 修正：用 $ 和 $ 匹配字面量括号，兼容任意空格/缩进
-          code, n2 = re.subn(
-              r"static\s+int\s+read_thread\s*$[^)]*$",
-              lambda m: stdin_thread,
-              code,
-              count=1
-          )
+              # 【关键修改】使用更宽松且精准的正则匹配 read_thread 函数头
+              # 匹配模式：static int read_thread (任意空白) ( void * arg )
+              # 这个正则可以兼容 FFmpeg 7.1 及大多数版本的格式
+              pattern = r"static\s+int\s+read_thread\s*$\s*void\s*\*\s*arg\s*$"
+              
+              match = re.search(pattern, code)
+              if not match:
+                  print("ERROR: Could not find 'static int read_thread(void *arg)' in ffplay.c")
+                  # 打印更多上下文帮助调试
+                  idx = code.find("read_thread")
+                  if idx != -1:
+                      print(f"Found 'read_thread' at index {idx}. Context:\n{code[idx-100:idx+200]}")
+                  else:
+                      print("'read_thread' string not found at all.")
+                  sys.exit(1)
           
-          # 新增调试输出：如果匹配失败，打印上下文直接排查
-          if n2 != 1:
-              print("DEBUG: read_thread 匹配失败，打印附近源码片段：")
-              idx = code.find("read_thread")
-              print(code[idx-300:idx+500])
-          
-          assert n2 == 1, "Failed to patch read_thread"
-
+              # 执行替换
+              code = code[:match.start()] + stdin_thread_code + code[match.end():]
 
           # 4. 进度输出与播放结束事件通知
           progress_hook = r"""    static double last_print = 0;

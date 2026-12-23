@@ -71,6 +71,7 @@ jobs:
           code = code.replace('flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;', 'flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;')
 
           # 2. 改造 do_exit: 查找函数定义并插入全局变量
+          # 修正正则：使用 $ 和 $ 匹配圆括号，去除错误的 $ 锚点
           do_exit_pattern = r'static\s+void\s+do_exit\s*$\s*VideoState\s*\*\s*\w+\s*$\s*\{'
           match_do_exit = re.search(do_exit_pattern, code)
 
@@ -92,6 +93,7 @@ jobs:
           insert_pos = match_do_exit.start()
           code = code[:insert_pos] + global_vars + code[insert_pos:]
 
+          # 重新搜索以获取新位置
           match_do_exit_new = re.search(do_exit_pattern, code)
           if not match_do_exit_new:
               print('ERROR: do_exit disappeared after inserting globals')
@@ -110,17 +112,17 @@ jobs:
           if brace_count == 0:
               end_body = i - 1
               new_body = '''
-              {
-                  if (g_state_mutex) {
-                      SDL_LockMutex(g_state_mutex);
-                      g_cur_is = NULL;
-                      SDL_UnlockMutex(g_state_mutex);
-                  }
-                  if (is) {
-                      stream_close(is);
-                  }
-                  return;
-              }'''
+          {
+              if (g_state_mutex) {
+                  SDL_LockMutex(g_state_mutex);
+                  g_cur_is = NULL;
+                  SDL_UnlockMutex(g_state_mutex);
+              }
+              if (is) {
+                  stream_close(is);
+              }
+              return;
+          }'''
               code = code[:start_body] + new_body + code[end_body+1:]
           else:
               print('ERROR: Could not find end of do_exit function')
@@ -162,6 +164,7 @@ jobs:
 
           static int read_thread(void *arg)'''
 
+          # 修正 read_thread 正则：正确转义圆括号
           pattern_read_thread = r'static\s+int\s+read_thread\s*$\s*void\s*\*\s*arg\s*$'
           match_rt = re.search(pattern_read_thread, code)
           if not match_rt:
@@ -194,6 +197,7 @@ jobs:
           code = code.replace(target_sync, progress_hook, 1)
 
           # 5. 改造 main() 入口
+          # 修正 main 正则：正确转义圆括号
           main_pattern = r'is\s*=\s*stream_open\s*$\s*input_filename\s*,\s*file_iformat\s*$\s*;[\s\S]*?event_loop\s*$\s*is\s*$\s*;[\s\S]*?/\*\s*never\s+returns\s*\*/[\s\S]*?return\s+0\s*;\s*\}'
           match_main = re.search(main_pattern, code)
           if not match_main:

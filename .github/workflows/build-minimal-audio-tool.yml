@@ -65,26 +65,14 @@ jobs:
           code = code.replace("static int display_disable;", "static int display_disable = 1;")
           code = code.replace("flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;", "flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;")
 
-          # 2. 在 do_exit 之前声明全局状态变量，确保全文件可见
-          global_vars = """
-          static VideoState *g_cur_is = NULL;
+          # 2. 在 do_exit 之前声明全局状态变量，并安全销毁当前流（不再直接退出进程）
+          do_exit_patch = """static VideoState *g_cur_is = NULL;
           static SDL_mutex *g_state_mutex = NULL;
           static char g_next_file[4096] = {0};
           static int g_global_volume = SDL_MIX_MAXVOLUME;
           static int g_quit_all = 0;
 
           static void do_exit(VideoState *is)
-          """
-          assert "static void do_exit(VideoState *is)" in code, "Failed to find do_exit header"
-          code = code.replace("static void do_exit(VideoState *is)", global_vars)
-
-          # 3. 改造 do_exit：安全销毁当前流并返回 main 循环
-          old_do_exit = """static void do_exit(VideoState *is)
-          {
-              if (is) {
-                  stream_close(is);
-              }"""
-          new_do_exit = """static void do_exit(VideoState *is)
           {
               if (g_state_mutex) {
                   SDL_LockMutex(g_state_mutex);
@@ -94,13 +82,14 @@ jobs:
               if (is) {
                   stream_close(is);
               }
-              return;"""
-          assert old_do_exit in code, "Failed to find do_exit body"
-          code = code.replace(old_do_exit, new_do_exit)
+              return;
+              if (0) {"""
 
-          # 4. 注入独立 Stdin 控制线程
-          stdin_thread = """
-          static int stdin_ctrl_thread(void *arg) {
+          assert "static void do_exit(VideoState *is)\n{\n    if (is) {" in code, "Failed to find do_exit"
+          code = code.replace("static void do_exit(VideoState *is)\n{\n    if (is) {", do_exit_patch, 1)
+
+          # 3. 注入独立 Stdin 控制线程
+          stdin_thread = """static int stdin_ctrl_thread(void *arg) {
               char buf[4096];
               setvbuf(stdout, NULL, _IONBF, 0);
               while (fgets(buf, sizeof(buf), stdin)) {
@@ -132,12 +121,14 @@ jobs:
               }
               return 0;
           }
-          """
-          code = code.replace("static int read_thread(void *arg)", stdin_thread + "\nstatic int read_thread(void *arg)")
 
-          # 5. 修复 packet_pending 字段名并添加进度/结束事件输出
-          progress_hook = """
-              static double last_print = 0;
+          static int read_thread(void *arg)"""
+
+          assert "static int read_thread(void *arg)" in code, "Failed to find read_thread"
+          code = code.replace("static int read_thread(void *arg)", stdin_thread, 1)
+
+          # 4. 进度输出与播放结束事件通知
+          progress_hook = """    static double last_print = 0;
               double now = av_gettime_relative() / 1000000.0;
               if (!is->paused && now - last_print > 0.2) {
                   printf("{\\"time\\":%.2f}\\n", get_master_clock(is));
@@ -152,20 +143,15 @@ jobs:
                   do_exit(is);
                   return;
               }
-          """
-          code = code.replace("if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)",
-                              progress_hook + "\n    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)")
+              if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)"""
 
-          # 6. 改造 main() 入口（使用花括号包裹局部作用域，消除 C90 声明混合警告）
-          old_main_open = """    is = stream_open(input_filename, file_iformat);
-              if (!is) {
-                  av_log(NULL, AV_LOG_FATAL, "Failed to initialize VideoState!\\n");
-                  do_exit(NULL);
-              }
+          target_sync = "    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)"
+          assert target_sync in code, "Failed to find sync check"
+          code = code.replace(target_sync, progress_hook, 1)
 
-              event_loop(is);"""
-
-          new_main_open = """    {
+          # 5. 改造 main() 入口（只替换 stream_open 到 event_loop 两行，避免多行缩进错误）
+          old_main_anchor = "    is = stream_open(input_filename, file_iformat);"
+          new_main_loop = """    {
                   char current_file[4096] = {0};
                   g_state_mutex = SDL_CreateMutex();
                   SDL_CreateThread(stdin_ctrl_thread, "stdin_ctrl", NULL);
@@ -210,9 +196,14 @@ jobs:
                       }
                       SDL_UnlockMutex(g_state_mutex);
                   }
-              }"""
-          assert old_main_open in code, "Failed to find main stream_open"
-          code = code.replace(old_main_open, new_main_open)
+              }
+              if (0) {
+                  is = stream_open(input_filename, file_iformat);"""
+
+          assert old_main_anchor in code, "Failed to find main stream_open"
+          assert "    event_loop(is);" in code, "Failed to find main event_loop"
+          code = code.replace(old_main_anchor, new_main_loop, 1)
+          code = code.replace("    event_loop(is);", "        event_loop(is);\n    }", 1)
 
           with open("fftools/ffplay.c", "w", encoding="utf-8") as f:
               f.write(code)

@@ -56,48 +56,85 @@ jobs:
       - name: 改造 ffplay.c (纯音频 + Stdin控制 + 单进程热切歌)
         working-directory: ./ffmpeg
         run: |
-          # 使用 python -c 直接生成补丁脚本，避免 YAML 缩进污染 Python 文件
           python3 -c "
-          import textwrap
-          script = textwrap.dedent('''
           import re
           import sys
           
           sys.stdout.reconfigure(encoding='utf-8')
           
-          with open(\"fftools/ffplay.c\", \"r\", encoding=\"utf-8\") as f:
+          with open('fftools/ffplay.c', 'r', encoding='utf-8') as f:
               code = f.read()
           
           # 1. 禁用视频与窗口渲染
-          code = code.replace(\"static int video_disable;\", \"static int video_disable = 1;\")
-          code = code.replace(\"static int display_disable;\", \"static int display_disable = 1;\")
-          code = code.replace(\"flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;\", \"flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;\")
+          code = code.replace('static int video_disable;', 'static int video_disable = 1;')
+          code = code.replace('static int display_disable;', 'static int display_disable = 1;')
+          code = code.replace('flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;', 'flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;')
           
-          # 2. 改造 do_exit
-          do_exit_pattern = r\"static void do_exit\$VideoState \\*is\$\\s*\\{\"
-          do_exit_replacement = r\"\"\"static VideoState *g_cur_is = NULL;
+          # 2. 改造 do_exit: 查找函数定义并插入全局变量
+          # 使用更宽松的正则，兼容不同版本的空格和参数名
+          do_exit_pattern = r'static\s+void\s+do_exit\s*$\s*VideoState\s*\*\s*\w+\s*$\s*\{'
+          match_do_exit = re.search(do_exit_pattern, code)
+          
+          if not match_do_exit:
+              print('ERROR: Could not find do_exit function definition')
+              # 打印附近内容帮助调试
+              idx = code.find('do_exit')
+              if idx != -1:
+                  print(f'Found do_exit at {idx}. Context:\n{code[idx-50:idx+200]}')
+              sys.exit(1)
+              
+          global_vars = '''static VideoState *g_cur_is = NULL;
           static SDL_mutex *g_state_mutex = NULL;
           static char g_next_file[4096] = {0};
           static int g_global_volume = SDL_MIX_MAXVOLUME;
           static int g_quit_all = 0;
           
-          static void do_exit(VideoState *is)
-          {
-              if (g_state_mutex) {
-                  SDL_LockMutex(g_state_mutex);
-                  g_cur_is = NULL;
-                  SDL_UnlockMutex(g_state_mutex);
-              }
-              if (is) {
-                  stream_close(is);
-              }
-              return;
-          \"\"\"
-          code, n1 = re.subn(do_exit_pattern, lambda m: do_exit_replacement, code, count=1)
-          assert n1 == 1, \"Failed to patch do_exit\"
+          '''
+          
+          # 在 do_exit 函数定义之前插入全局变量
+          insert_pos = match_do_exit.start()
+          code = code[:insert_pos] + global_vars + code[insert_pos:]
+          
+          # 修改 do_exit 函数体，使其只关闭当前流而不退出进程
+          # 重新搜索 do_exit，因为位置变了
+          match_do_exit_new = re.search(do_exit_pattern, code)
+          if match_do_exit_new:
+              start_body = match_do_exit_new.end()
+              # 找到函数体的结束括号 }
+              # 简单策略：查找下一个独立的 }
+              brace_count = 1
+              i = start_body
+              while i < len(code) and brace_count > 0:
+                  if code[i] == '{':
+                      brace_count += 1
+                  elif code[i] == '}':
+                      brace_count -= 1
+                  i += 1
+              
+              if brace_count == 0:
+                  end_body = i - 1
+                  new_body = '''
+                  {
+                      if (g_state_mutex) {
+                          SDL_LockMutex(g_state_mutex);
+                          g_cur_is = NULL;
+                          SDL_UnlockMutex(g_state_mutex);
+                      }
+                      if (is) {
+                          stream_close(is);
+                      }
+                      return;
+                  }'''
+                  code = code[:start_body] + new_body + code[end_body+1:]
+              else:
+                  print('ERROR: Could not find end of do_exit function')
+                  sys.exit(1)
+          else:
+              print('ERROR: do_exit disappeared after inserting globals')
+              sys.exit(1)
           
           # 3. 注入独立 Stdin 控制线程
-          stdin_thread_code = \"\"\"static int stdin_ctrl_thread(void *arg) {
+          stdin_thread_code = '''static int stdin_ctrl_thread(void *arg) {
               char buf[4096];
               setvbuf(stdout, NULL, _IONBF, 0);
               while (fgets(buf, sizeof(buf), stdin)) {
@@ -130,17 +167,17 @@ jobs:
               return 0;
           }
           
-          static int read_thread(void *arg)\"\"\"
+          static int read_thread(void *arg)'''
           
-          pattern = r\"static\\s+int\\s+read_thread\\s*\$\\s*void\\s*\\*\\s*arg\\s*\$\"
-          match = re.search(pattern, code)
-          if not match:
-              print(\"ERROR: Could not find read_thread\")
+          pattern_read_thread = r'static\s+int\s+read_thread\s*$\s*void\s*\*\s*arg\s*$'
+          match_rt = re.search(pattern_read_thread, code)
+          if not match_rt:
+              print('ERROR: Could not find read_thread')
               sys.exit(1)
-          code = code[:match.start()] + stdin_thread_code + code[match.end():]
+          code = code[:match_rt.start()] + stdin_thread_code + code[match_rt.end():]
           
           # 4. 进度输出与播放结束事件通知
-          progress_hook = r\"\"\"    static double last_print = 0;
+          progress_hook = '''    static double last_print = 0;
               double now = av_gettime_relative() / 1000000.0;
               if (!is->paused && now - last_print > 0.2) {
                   printf(\"{\\\\\"time\\\\\":%.2f}\\\\n\", get_master_clock(is));
@@ -155,14 +192,27 @@ jobs:
                   do_exit(is);
                   return;
               }
-              if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)\"\"\"
-          target_sync = \"    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)\"
-          assert target_sync in code, \"Failed to find sync check\"
+              if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)'''
+          
+          target_sync = '    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)'
+          if target_sync not in code:
+              print('ERROR: Could not find sync check target')
+              sys.exit(1)
           code = code.replace(target_sync, progress_hook, 1)
           
           # 5. 改造 main() 入口
-          main_tail_pattern = r\"is = stream_open\$input_filename, file_iformat\$;[\\s\\S]*?event_loop\$is\$;\\s*/\\* never returns \\*/\\s*return 0;\\s*\\}\"
-          main_tail_replacement = r\"\"\"{
+          # 查找 main 函数中 stream_open 和 event_loop 的部分
+          main_pattern = r'is\s*=\s*stream_open\s*$\s*input_filename\s*,\s*file_iformat\s*$\s*;[\s\S]*?event_loop\s*$\s*is\s*$\s*;[\s\S]*?/\*\s*never\s+returns\s*\*/[\s\S]*?return\s+0\s*;\s*\}'
+          match_main = re.search(main_pattern, code)
+          if not match_main:
+              print('ERROR: Could not find main tail pattern')
+              # 尝试打印 main 函数末尾
+              idx = code.find('event_loop(is)')
+              if idx != -1:
+                  print(f'Found event_loop at {idx}. Context:\n{code[idx-200:idx+500]}')
+              sys.exit(1)
+              
+          main_replacement = '''{
                   char current_file[4096] = {0};
                   g_state_mutex = SDL_CreateMutex();
                   SDL_CreateThread(stdin_ctrl_thread, \"stdin_ctrl\", NULL);
@@ -209,15 +259,14 @@ jobs:
                   }
               }
               return 0;
-          }\"\"\"
-          code, n3 = re.subn(main_tail_pattern, lambda m: main_tail_replacement, code, count=1)
-          assert n3 == 1, \"Failed to patch main tail\"
+          }'''
           
-          with open(\"fftools/ffplay.c\", \"w\", encoding=\"utf-8\") as f:
+          code = code[:match_main.start()] + main_replacement + code[match_main.end():]
+          
+          with open('fftools/ffplay.c', 'w', encoding='utf-8') as f:
               f.write(code)
-          ''')
-          with open('patch_ffplay.py', 'w', encoding='utf-8') as f:
-              f.write(script)
+          
+          print('✅ Patch applied successfully')
           "
           python3 patch_ffplay.py
 

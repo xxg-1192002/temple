@@ -65,8 +65,9 @@ jobs:
           code = code.replace("static int display_disable;", "static int display_disable = 1;")
           code = code.replace("flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;", "flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;")
 
-          # 2. 在 do_exit 之前声明全局状态变量，并安全销毁当前流（不再直接退出进程）
-          do_exit_patch = """static VideoState *g_cur_is = NULL;
+          # 2. 完整替换 do_exit 函数体（包含结尾闭合大括号，避免悬空）
+          old_do_exit_anchor = "static void do_exit(VideoState *is)\n{\n    if (is) {\n        stream_close(is);\n    }"
+          new_do_exit = """static VideoState *g_cur_is = NULL;
           static SDL_mutex *g_state_mutex = NULL;
           static char g_next_file[4096] = {0};
           static int g_global_volume = SDL_MIX_MAXVOLUME;
@@ -85,8 +86,8 @@ jobs:
               return;
               if (0) {"""
 
-          assert "static void do_exit(VideoState *is)\n{\n    if (is) {" in code, "Failed to find do_exit"
-          code = code.replace("static void do_exit(VideoState *is)\n{\n    if (is) {", do_exit_patch, 1)
+          assert old_do_exit_anchor in code, "Failed to find do_exit"
+          code = code.replace(old_do_exit_anchor, new_do_exit, 1)
 
           # 3. 注入独立 Stdin 控制线程
           stdin_thread = """static int stdin_ctrl_thread(void *arg) {
@@ -149,7 +150,7 @@ jobs:
           assert target_sync in code, "Failed to find sync check"
           code = code.replace(target_sync, progress_hook, 1)
 
-          # 5. 改造 main() 入口（只替换 stream_open 到 event_loop 两行，避免多行缩进错误）
+          # 5. 改造 main() 入口（直接包含 return 0; 完整闭合 main 函数）
           old_main_anchor = "    is = stream_open(input_filename, file_iformat);"
           new_main_loop = """    {
                   char current_file[4096] = {0};
@@ -196,14 +197,15 @@ jobs:
                       }
                       SDL_UnlockMutex(g_state_mutex);
                   }
+                  return 0;
               }
               if (0) {
                   is = stream_open(input_filename, file_iformat);"""
 
           assert old_main_anchor in code, "Failed to find main stream_open"
-          assert "    event_loop(is);" in code, "Failed to find main event_loop"
+          assert "    event_loop(is);\n\n    return 0;\n}" in code, "Failed to find main end"
           code = code.replace(old_main_anchor, new_main_loop, 1)
-          code = code.replace("    event_loop(is);", "        event_loop(is);\n    }", 1)
+          code = code.replace("    event_loop(is);\n\n    return 0;\n}", "        event_loop(is);\n    }\n    return 0;\n}", 1)
 
           with open("fftools/ffplay.c", "w", encoding="utf-8") as f:
               f.write(code)

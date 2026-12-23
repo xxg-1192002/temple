@@ -127,7 +127,12 @@ jobs:
           }
 
           static int read_thread(void *arg)"""
-          code, n2 = re.subn(r"static\s+int\s+read_thread\s*$\s*void\s*\*\s*arg\s*$", lambda m: stdin_thread, code, count=1)
+          code, n2 = re.subn(
+              r"static\s+int\s+read_thread\s*$\s*void\s*\*\s*arg\s*$",
+              lambda m: stdin_thread, 
+              code, 
+              count=1
+          )
           assert n2 == 1, "Failed to patch read_thread"
 
           # 4. 进度输出与播放结束事件通知

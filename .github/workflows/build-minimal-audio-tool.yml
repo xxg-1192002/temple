@@ -67,9 +67,9 @@ jobs:
           code = code.replace("static int display_disable;", "static int display_disable = 1;")
           code = code.replace("flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;", "flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;")
 
-          # 2. 在 do_exit 之前声明全局状态变量，并改造 do_exit 为仅销毁当前流（不退出进程）
+          # 2. 在 do_exit 之前声明全局状态变量，并改造 do_exit 为仅销毁当前流
           do_exit_pattern = r"static void do_exit\(VideoState \*is\)\s*\{"
-          do_exit_replacement = """static VideoState *g_cur_is = NULL;
+          do_exit_replacement = r"""static VideoState *g_cur_is = NULL;
           static SDL_mutex *g_state_mutex = NULL;
           static char g_next_file[4096] = {0};
           static int g_global_volume = SDL_MIX_MAXVOLUME;
@@ -87,21 +87,21 @@ jobs:
               }
               return;
           """
-          code, n1 = re.subn(do_exit_pattern, do_exit_replacement, code, count=1)
+          code, n1 = re.subn(do_exit_pattern, lambda m: do_exit_replacement, code, count=1)
           assert n1 == 1, "Failed to patch do_exit"
 
           # 3. 注入独立 Stdin 控制线程
-          stdin_thread = """static int stdin_ctrl_thread(void *arg) {
+          stdin_thread = r"""static int stdin_ctrl_thread(void *arg) {
               char buf[4096];
               setvbuf(stdout, NULL, _IONBF, 0);
               while (fgets(buf, sizeof(buf), stdin)) {
-                  buf[strcspn(buf, "\\r\\n")] = 0;
-                  if (buf[0] == '\\0') continue;
+                  buf[strcspn(buf, "\r\n")] = 0;
+                  if (buf[0] == '\0') continue;
 
                   SDL_LockMutex(g_state_mutex);
                   if (strncmp(buf, "load ", 5) == 0) {
                       strncpy(g_next_file, buf + 5, sizeof(g_next_file) - 1);
-                      g_next_file[sizeof(g_next_file) - 1] = '\\0';
+                      g_next_file[sizeof(g_next_file) - 1] = '\0';
                       if (g_cur_is) {
                           g_cur_is->abort_request = 1;
                       }
@@ -114,7 +114,7 @@ jobs:
                       if (g_cur_is) g_cur_is->audio_volume = g_global_volume;
                   } else if (strncmp(buf, "quit", 4) == 0) {
                       g_quit_all = 1;
-                      g_next_file[0] = '\\0';
+                      g_next_file[0] = '\0';
                       if (g_cur_is) g_cur_is->abort_request = 1;
                       SDL_UnlockMutex(g_state_mutex);
                       break;
@@ -125,14 +125,14 @@ jobs:
           }
 
           static int read_thread(void *arg)"""
-          code, n2 = re.subn(r"static int read_thread\(void \*arg\)", stdin_thread, code, count=1)
+          code, n2 = re.subn(r"static int read_thread\(void \*arg\)", lambda m: stdin_thread, code, count=1)
           assert n2 == 1, "Failed to patch read_thread"
 
-          # 4. 进度输出与播放结束事件通知（使用真实字段 packet_pending）
-          progress_hook = """    static double last_print = 0;
+          # 4. 进度输出与播放结束事件通知
+          progress_hook = r"""    static double last_print = 0;
               double now = av_gettime_relative() / 1000000.0;
               if (!is->paused && now - last_print > 0.2) {
-                  printf("{\\"time\\":%.2f}\\n", get_master_clock(is));
+                  printf("{\"time\":%.2f}\n", get_master_clock(is));
                   last_print = now;
               }
               if (is->abort_request) {
@@ -140,7 +140,7 @@ jobs:
                   return;
               }
               if (is->eof && is->audioq.nb_packets == 0 && !is->auddec.packet_pending) {
-                  printf("{\\"event\\":\\"eof\\"}\\n");
+                  printf("{\"event\":\"eof\"}\n");
                   do_exit(is);
                   return;
               }
@@ -149,9 +149,9 @@ jobs:
           assert target_sync in code, "Failed to find sync check"
           code = code.replace(target_sync, progress_hook, 1)
 
-          # 5. 正则精准替换 main() 末尾的 stream_open -> event_loop -> return 0 整段块
+          # 5. 改造 main() 入口
           main_tail_pattern = r"is = stream_open\(input_filename, file_iformat\);[\s\S]*?event_loop\(is\);\s*/\* never returns \*/\s*return 0;\s*\}"
-          main_tail_replacement = """{
+          main_tail_replacement = r"""{
                   char current_file[4096] = {0};
                   g_state_mutex = SDL_CreateMutex();
                   SDL_CreateThread(stdin_ctrl_thread, "stdin_ctrl", NULL);
@@ -161,12 +161,12 @@ jobs:
                   }
 
                   while (!g_quit_all) {
-                      if (current_file[0] == '\\0') {
+                      if (current_file[0] == '\0') {
                           SDL_Delay(20);
                           SDL_LockMutex(g_state_mutex);
-                          if (g_next_file[0] != '\\0') {
+                          if (g_next_file[0] != '\0') {
                               strcpy(current_file, g_next_file);
-                              g_next_file[0] = '\\0';
+                              g_next_file[0] = '\0';
                           }
                           SDL_UnlockMutex(g_state_mutex);
                           continue;
@@ -174,8 +174,8 @@ jobs:
 
                       is = stream_open(current_file, file_iformat);
                       if (!is) {
-                          printf("{\\"event\\":\\"error\\",\\"file\\":\\"%s\\"}\\n", current_file);
-                          current_file[0] = '\\0';
+                          printf("{\"event\":\"error\",\"file\":\"%s\"}\n", current_file);
+                          current_file[0] = '\0';
                           continue;
                       }
 
@@ -184,22 +184,22 @@ jobs:
                       g_cur_is = is;
                       SDL_UnlockMutex(g_state_mutex);
 
-                      printf("{\\"event\\":\\"loaded\\",\\"file\\":\\"%s\\"}\\n", current_file);
+                      printf("{\"event\":\"loaded\",\"file\":\"%s\"}\n", current_file);
                       event_loop(is);
 
                       SDL_LockMutex(g_state_mutex);
-                      if (g_next_file[0] != '\\0') {
+                      if (g_next_file[0] != '\0') {
                           strcpy(current_file, g_next_file);
-                          g_next_file[0] = '\\0';
+                          g_next_file[0] = '\0';
                       } else {
-                          current_file[0] = '\\0';
+                          current_file[0] = '\0';
                       }
                       SDL_UnlockMutex(g_state_mutex);
                   }
               }
               return 0;
           }"""
-          code, n3 = re.subn(main_tail_pattern, main_tail_replacement, code, count=1)
+          code, n3 = re.subn(main_tail_pattern, lambda m: main_tail_replacement, code, count=1)
           assert n3 == 1, "Failed to patch main tail"
 
           with open("fftools/ffplay.c", "w", encoding="utf-8") as f:

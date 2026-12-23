@@ -56,27 +56,31 @@ jobs:
       - name: 改造 ffplay.c (纯音频 + Stdin控制 + 单进程热切歌)
         working-directory: ./ffmpeg
         run: |
-          cat << 'EOF' > patch_ffplay.py
+          # 使用 python -c 直接生成补丁脚本，避免 YAML 缩进污染 Python 文件
+          python3 -c "
+          import textwrap
+          script = textwrap.dedent('''
           import re
           import sys
+          
           sys.stdout.reconfigure(encoding='utf-8')
           
-          with open("fftools/ffplay.c", "r", encoding="utf-8") as f:
+          with open(\"fftools/ffplay.c\", \"r\", encoding=\"utf-8\") as f:
               code = f.read()
-
-          # 1. 禁用视频与窗口渲染，仅初始化音频与定时器
-          code = code.replace("static int video_disable;", "static int video_disable = 1;")
-          code = code.replace("static int display_disable;", "static int display_disable = 1;")
-          code = code.replace("flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;", "flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;")
-
-          # 2. 在 do_exit 之前声明全局状态变量，并改造 do_exit 为仅销毁当前流
-          do_exit_pattern = r"static void do_exit\(VideoState \*is\)\s*\{"
-          do_exit_replacement = r"""static VideoState *g_cur_is = NULL;
+          
+          # 1. 禁用视频与窗口渲染
+          code = code.replace(\"static int video_disable;\", \"static int video_disable = 1;\")
+          code = code.replace(\"static int display_disable;\", \"static int display_disable = 1;\")
+          code = code.replace(\"flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;\", \"flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;\")
+          
+          # 2. 改造 do_exit
+          do_exit_pattern = r\"static void do_exit\$VideoState \\*is\$\\s*\\{\"
+          do_exit_replacement = r\"\"\"static VideoState *g_cur_is = NULL;
           static SDL_mutex *g_state_mutex = NULL;
           static char g_next_file[4096] = {0};
           static int g_global_volume = SDL_MIX_MAXVOLUME;
           static int g_quit_all = 0;
-
+          
           static void do_exit(VideoState *is)
           {
               if (g_state_mutex) {
@@ -88,36 +92,35 @@ jobs:
                   stream_close(is);
               }
               return;
-          """
+          \"\"\"
           code, n1 = re.subn(do_exit_pattern, lambda m: do_exit_replacement, code, count=1)
-          assert n1 == 1, "Failed to patch do_exit"
-
-              # 3. 注入独立 Stdin 控制线程
-              # 定义要插入的新线程函数 + 原始 read_thread 声明
-              stdin_thread_code = """static int stdin_ctrl_thread(void *arg) {
+          assert n1 == 1, \"Failed to patch do_exit\"
+          
+          # 3. 注入独立 Stdin 控制线程
+          stdin_thread_code = \"\"\"static int stdin_ctrl_thread(void *arg) {
               char buf[4096];
               setvbuf(stdout, NULL, _IONBF, 0);
               while (fgets(buf, sizeof(buf), stdin)) {
-                  buf[strcspn(buf, "\\r\\n")] = 0;
-                  if (buf[0] == '\\0') continue;
+                  buf[strcspn(buf, \"\\\\r\\\\n\")] = 0;
+                  if (buf[0] == '\\\\0') continue;
           
                   SDL_LockMutex(g_state_mutex);
-                  if (strncmp(buf, "load ", 5) == 0) {
+                  if (strncmp(buf, \"load \", 5) == 0) {
                       strncpy(g_next_file, buf + 5, sizeof(g_next_file) - 1);
-                      g_next_file[sizeof(g_next_file) - 1] = '\\0';
+                      g_next_file[sizeof(g_next_file) - 1] = '\\\\0';
                       if (g_cur_is) {
                           g_cur_is->abort_request = 1;
                       }
-                  } else if (strncmp(buf, "pause", 5) == 0) {
+                  } else if (strncmp(buf, \"pause\", 5) == 0) {
                       if (g_cur_is) toggle_pause(g_cur_is);
-                  } else if (strncmp(buf, "seek ", 5) == 0) {
+                  } else if (strncmp(buf, \"seek \", 5) == 0) {
                       if (g_cur_is) stream_seek(g_cur_is, (int64_t)(atof(buf + 5) * AV_TIME_BASE), 0, 0);
-                  } else if (strncmp(buf, "vol ", 4) == 0) {
+                  } else if (strncmp(buf, \"vol \", 4) == 0) {
                       g_global_volume = av_clip(atoi(buf + 4) * SDL_MIX_MAXVOLUME / 100, 0, SDL_MIX_MAXVOLUME);
                       if (g_cur_is) g_cur_is->audio_volume = g_global_volume;
-                  } else if (strncmp(buf, "quit", 4) == 0) {
+                  } else if (strncmp(buf, \"quit\", 4) == 0) {
                       g_quit_all = 1;
-                      g_next_file[0] = '\\0';
+                      g_next_file[0] = '\\\\0';
                       if (g_cur_is) g_cur_is->abort_request = 1;
                       SDL_UnlockMutex(g_state_mutex);
                       break;
@@ -127,33 +130,20 @@ jobs:
               return 0;
           }
           
-          /* Original read_thread definition starts here */
-          static int read_thread(void *arg)"""
+          static int read_thread(void *arg)\"\"\"
           
-              # 【关键修改】使用更宽松且精准的正则匹配 read_thread 函数头
-              # 匹配模式：static int read_thread (任意空白) ( void * arg )
-              # 这个正则可以兼容 FFmpeg 7.1 及大多数版本的格式
-              pattern = r"static\s+int\s+read_thread\s*$\s*void\s*\*\s*arg\s*$"
-              
-              match = re.search(pattern, code)
-              if not match:
-                  print("ERROR: Could not find 'static int read_thread(void *arg)' in ffplay.c")
-                  # 打印更多上下文帮助调试
-                  idx = code.find("read_thread")
-                  if idx != -1:
-                      print(f"Found 'read_thread' at index {idx}. Context:\n{code[idx-100:idx+200]}")
-                  else:
-                      print("'read_thread' string not found at all.")
-                  sys.exit(1)
+          pattern = r\"static\\s+int\\s+read_thread\\s*\$\\s*void\\s*\\*\\s*arg\\s*\$\"
+          match = re.search(pattern, code)
+          if not match:
+              print(\"ERROR: Could not find read_thread\")
+              sys.exit(1)
+          code = code[:match.start()] + stdin_thread_code + code[match.end():]
           
-              # 执行替换
-              code = code[:match.start()] + stdin_thread_code + code[match.end():]
-
           # 4. 进度输出与播放结束事件通知
-          progress_hook = r"""    static double last_print = 0;
+          progress_hook = r\"\"\"    static double last_print = 0;
               double now = av_gettime_relative() / 1000000.0;
               if (!is->paused && now - last_print > 0.2) {
-                  printf("{\"time\":%.2f}\n", get_master_clock(is));
+                  printf(\"{\\\\\"time\\\\\":%.2f}\\\\n\", get_master_clock(is));
                   last_print = now;
               }
               if (is->abort_request) {
@@ -161,71 +151,74 @@ jobs:
                   return;
               }
               if (is->eof && is->audioq.nb_packets == 0 && !is->auddec.packet_pending) {
-                  printf("{\"event\":\"eof\"}\n");
+                  printf(\"{\\\\\"event\\\\\":\\\\\"eof\\\\\"}\\\\n\");
                   do_exit(is);
                   return;
               }
-              if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)"""
-          target_sync = "    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)"
-          assert target_sync in code, "Failed to find sync check"
+              if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)\"\"\"
+          target_sync = \"    if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)\"
+          assert target_sync in code, \"Failed to find sync check\"
           code = code.replace(target_sync, progress_hook, 1)
-
+          
           # 5. 改造 main() 入口
-          main_tail_pattern = r"is = stream_open\(input_filename, file_iformat\);[\s\S]*?event_loop\(is\);\s*/\* never returns \*/\s*return 0;\s*\}"
-          main_tail_replacement = r"""{
+          main_tail_pattern = r\"is = stream_open\$input_filename, file_iformat\$;[\\s\\S]*?event_loop\$is\$;\\s*/\\* never returns \\*/\\s*return 0;\\s*\\}\"
+          main_tail_replacement = r\"\"\"{
                   char current_file[4096] = {0};
                   g_state_mutex = SDL_CreateMutex();
-                  SDL_CreateThread(stdin_ctrl_thread, "stdin_ctrl", NULL);
-
+                  SDL_CreateThread(stdin_ctrl_thread, \"stdin_ctrl\", NULL);
+          
                   if (input_filename) {
                       strncpy(current_file, input_filename, sizeof(current_file) - 1);
                   }
-
+          
                   while (!g_quit_all) {
-                      if (current_file[0] == '\0') {
+                      if (current_file[0] == '\\\\0') {
                           SDL_Delay(20);
                           SDL_LockMutex(g_state_mutex);
-                          if (g_next_file[0] != '\0') {
+                          if (g_next_file[0] != '\\\\0') {
                               strcpy(current_file, g_next_file);
-                              g_next_file[0] = '\0';
+                              g_next_file[0] = '\\\\0';
                           }
                           SDL_UnlockMutex(g_state_mutex);
                           continue;
                       }
-
+          
                       is = stream_open(current_file, file_iformat);
                       if (!is) {
-                          printf("{\"event\":\"error\",\"file\":\"%s\"}\n", current_file);
-                          current_file[0] = '\0';
+                          printf(\"{\\\\\"event\\\\\":\\\\\"error\\\\\",\\\\\"file\\\\\":\\\\\"%s\\\\\"}\\\\n\", current_file);
+                          current_file[0] = '\\\\0';
                           continue;
                       }
-
+          
                       SDL_LockMutex(g_state_mutex);
                       is->audio_volume = g_global_volume;
                       g_cur_is = is;
                       SDL_UnlockMutex(g_state_mutex);
-
-                      printf("{\"event\":\"loaded\",\"file\":\"%s\"}\n", current_file);
+          
+                      printf(\"{\\\\\"event\\\\\":\\\\\"loaded\\\\\",\\\\\"file\\\\\":\\\\\"%s\\\\\"}\\\\n\", current_file);
                       event_loop(is);
-
+          
                       SDL_LockMutex(g_state_mutex);
-                      if (g_next_file[0] != '\0') {
+                      if (g_next_file[0] != '\\\\0') {
                           strcpy(current_file, g_next_file);
-                          g_next_file[0] = '\0';
+                          g_next_file[0] = '\\\\0';
                       } else {
-                          current_file[0] = '\0';
+                          current_file[0] = '\\\\0';
                       }
                       SDL_UnlockMutex(g_state_mutex);
                   }
               }
               return 0;
-          }"""
+          }\"\"\"
           code, n3 = re.subn(main_tail_pattern, lambda m: main_tail_replacement, code, count=1)
-          assert n3 == 1, "Failed to patch main tail"
-
-          with open("fftools/ffplay.c", "w", encoding="utf-8") as f:
+          assert n3 == 1, \"Failed to patch main tail\"
+          
+          with open(\"fftools/ffplay.c\", \"w\", encoding=\"utf-8\") as f:
               f.write(code)
-          EOF
+          ''')
+          with open('patch_ffplay.py', 'w', encoding='utf-8') as f:
+              f.write(script)
+          "
           python3 patch_ffplay.py
 
       - name: 最小化裁剪并静态编译
@@ -240,19 +233,22 @@ jobs:
             --enable-ffmpeg --disable-ffprobe --enable-ffplay --enable-sdl2 \
             --enable-swscale --enable-avfilter \
             --enable-schannel \
-            --enable-swresample \
-            --enable-resample \
-            --extra-cflags="-O2" \
             --disable-avdevice --disable-postproc \
-            --enable-protocol=file,pipe \
+            --enable-protocol=file,pipe,http,https,tls \
             --enable-demuxer=mp3,flac,aac,ogg,wav,mov,image2,mjpeg,png_pipe \
             --enable-muxer=mp3,flac,ogg,wav,mp4,ipod,adts,image2,mjpeg \
             --enable-parser=mpegaudio,flac,aac,opus,vorbis,mjpeg,png \
             --enable-decoder=mp3,flac,aac,vorbis,opus,pcm_s16le,pcm_s24le,pcm_f32le \
-            --enable-filter=aresample,volume,anull
+            --enable-filter=aresample,volume,anull \
+            --enable-swresample \
+            --enable-resample
           make -j$(nproc)
           make install
-          strip dist/bin/ffplay.exe dist/bin/ffmpeg.exe  
+          strip dist/bin/ffplay.exe dist/bin/ffmpeg.exe
+
+      - name: 验证编译产物
+        working-directory: ./ffmpeg
+        run: |
           ./dist/bin/ffplay.exe -version
           ./dist/bin/ffmpeg.exe -version
           echo "✅ 编译产物验证通过"
@@ -264,3 +260,4 @@ jobs:
           path: |
             ffmpeg/dist/bin/ffplay.exe
             ffmpeg/dist/bin/ffmpeg.exe
+          retention-days: 30

@@ -50,8 +50,8 @@ jobs:
 
       - name: 拉取 FFmpeg 7.1 源码
         run: |
-          REPO_URL="https://github.com"
-          git clone --depth 1 --branch n7.1 "$REPO_URL" ffmpeg
+          HOST="https://github.com"
+          git clone --depth 1 --branch n7.1 "$HOST/FFmpeg/FFmpeg.git" ffmpeg
       - name: 改造 ffplay.c (纯音频 + 无参冷启动 + Stdin控制 + 单进程热切歌)
         working-directory: ./ffmpeg
         run: |

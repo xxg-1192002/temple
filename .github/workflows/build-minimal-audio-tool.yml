@@ -69,7 +69,7 @@ jobs:
           code = code.replace('static int video_disable;', 'static int video_disable = 1;')
           code = code.replace('static int display_disable;', 'static int display_disable = 1;')
 
-          # 2. 改造 do_exit: 注入全局变量、JSON路径转义辅助函数并阻止进程退出
+          # 2. 改造 do_exit: 注入全局互斥锁（含打印锁）与线程安全的 JSON 输出函数
           do_exit_pattern = r'static\s+void\s+do_exit\s*\(\s*VideoState\s*\*\s*\w+\s*\)\s*\{'
           match_do_exit = re.search(do_exit_pattern, code)
           if not match_do_exit:
@@ -78,17 +78,35 @@ jobs:
 
           global_vars = '''static VideoState *g_cur_is = NULL;
           static SDL_mutex *g_state_mutex = NULL;
+          static SDL_mutex *g_print_mutex = NULL;
           static char g_next_file[4096] = {0};
           static int g_global_volume = SDL_MIX_MAXVOLUME;
           static int g_quit_all = 0;
 
           static void print_json_event_file(const char *ev, const char *path) {
+              if (g_print_mutex) SDL_LockMutex(g_print_mutex);
               printf("{\\"event\\":\\"%s\\",\\"file\\":\\"", ev);
               for (const char *p = path; *p; p++) {
                   if (*p == '\\\\' || *p == '"') putchar('\\\\');
                   putchar(*p);
               }
               printf("\\"}\\n");
+              fflush(stdout);
+              if (g_print_mutex) SDL_UnlockMutex(g_print_mutex);
+          }
+
+          static void print_json_simple(const char *json_str) {
+              if (g_print_mutex) SDL_LockMutex(g_print_mutex);
+              printf("%s\\n", json_str);
+              fflush(stdout);
+              if (g_print_mutex) SDL_UnlockMutex(g_print_mutex);
+          }
+
+          static void print_json_time(double clk) {
+              if (g_print_mutex) SDL_LockMutex(g_print_mutex);
+              printf("{\\"time\\":%.2f}\\n", clk);
+              fflush(stdout);
+              if (g_print_mutex) SDL_UnlockMutex(g_print_mutex);
           }
 
           '''
@@ -125,7 +143,7 @@ jobs:
               print('ERROR: Could not find end of do_exit function')
               sys.exit(1)
 
-          # 3. 注入独立 Stdin 控制线程
+          # 3. 注入独立 Stdin 控制线程（热切歌时同步触发 FF_QUIT_EVENT 唤醒主循环）
           stdin_thread_code = '''static int stdin_ctrl_thread(void *arg) {
               char buf[4096];
               setvbuf(stdout, NULL, _IONBF, 0);
@@ -139,6 +157,10 @@ jobs:
                       g_next_file[sizeof(g_next_file) - 1] = '\\0';
                       if (g_cur_is) {
                           g_cur_is->abort_request = 1;
+                          SDL_Event ev;
+                          ev.type = FF_QUIT_EVENT;
+                          ev.user.data1 = g_cur_is;
+                          SDL_PushEvent(&ev);
                       }
                   } else if (strncmp(buf, "pause", 5) == 0) {
                       if (g_cur_is) toggle_pause(g_cur_is);
@@ -150,7 +172,13 @@ jobs:
                   } else if (strncmp(buf, "quit", 4) == 0) {
                       g_quit_all = 1;
                       g_next_file[0] = '\\0';
-                      if (g_cur_is) g_cur_is->abort_request = 1;
+                      if (g_cur_is) {
+                          g_cur_is->abort_request = 1;
+                          SDL_Event ev;
+                          ev.type = FF_QUIT_EVENT;
+                          ev.user.data1 = g_cur_is;
+                          SDL_PushEvent(&ev);
+                      }
                       SDL_UnlockMutex(g_state_mutex);
                       break;
                   }
@@ -158,7 +186,13 @@ jobs:
               }
               SDL_LockMutex(g_state_mutex);
               g_quit_all = 1;
-              if (g_cur_is) g_cur_is->abort_request = 1;
+              if (g_cur_is) {
+                  g_cur_is->abort_request = 1;
+                  SDL_Event ev;
+                  ev.type = FF_QUIT_EVENT;
+                  ev.user.data1 = g_cur_is;
+                  SDL_PushEvent(&ev);
+              }
               SDL_UnlockMutex(g_state_mutex);
               return 0;
           }
@@ -172,36 +206,32 @@ jobs:
               sys.exit(1)
           code = code[:match_rt.start()] + stdin_thread_code + code[match_rt.end():]
 
-          # 4. 修复 read_thread 失败时输出 error 事件，以及 event_loop 退出后立即 return 防止崩溃
+          # 4. 修复 read_thread 失败通知与 event_loop 安全退出
           fail_hook = ''' fail:
               if (!is->abort_request && is->filename) {
                   print_json_event_file("error", is->filename);
               }'''
           if ' fail:' in code:
               code = code.replace(' fail:', fail_hook, 1)
-          else:
-              print('WARNING: Could not find fail: label in read_thread')
 
-          # 阻止 event_loop 在调用 do_exit(cur_stream) 后继续访问已被释放的 cur_stream
           code = code.replace('do_exit(cur_stream);', 'do_exit(cur_stream); return;')
-
-          # 5. 进度输出与播放结束事件通知
+          # 5. 进度输出与 EOF 事件：通过发送 FF_QUIT_EVENT 让 event_loop 安全退出
           progress_hook = '''    static double last_print = 0;
               double now = av_gettime_relative() / 1000000.0;
               if (!is->paused && now - last_print > 0.2) {
                   double clk = get_master_clock(is);
                   if (!isnan(clk)) {
-                      printf("{\\"time\\":%.2f}\\n", clk);
+                      print_json_time(clk);
                   }
                   last_print = now;
               }
-              if (is->abort_request) {
-                  do_exit(is);
-                  return;
-              }
-              if (is->eof && is->audioq.nb_packets == 0 && !is->auddec.packet_pending) {
-                  printf("{\\"event\\":\\"eof\\"}\\n");
-                  do_exit(is);
+              if (is->eof && is->audioq.nb_packets == 0 && !is->auddec.packet_pending && !is->abort_request) {
+                  print_json_simple("{\\"event\\":\\"eof\\"}");
+                  is->abort_request = 1;
+                  SDL_Event ev;
+                  ev.type = FF_QUIT_EVENT;
+                  ev.user.data1 = is;
+                  SDL_PushEvent(&ev);
                   return;
               }
               if (!is->paused && get_master_sync_type(is) == AV_SYNC_EXTERNAL_CLOCK && is->realtime)'''
@@ -253,6 +283,7 @@ jobs:
               SDL_EventState(SDL_USEREVENT, SDL_IGNORE);
 
               g_state_mutex = SDL_CreateMutex();
+              g_print_mutex = SDL_CreateMutex();
               SDL_CreateThread(stdin_ctrl_thread, "stdin_ctrl", NULL);
 
               if (input_filename) {
@@ -271,6 +302,7 @@ jobs:
                       continue;
                   }
 
+                  print_json_event_file("loaded", current_file);
                   is = stream_open(current_file, file_iformat);
                   if (!is) {
                       print_json_event_file("error", current_file);
@@ -283,7 +315,6 @@ jobs:
                   g_cur_is = is;
                   SDL_UnlockMutex(g_state_mutex);
 
-                  print_json_event_file("loaded", current_file);
                   event_loop(is);
 
                   SDL_LockMutex(g_state_mutex);

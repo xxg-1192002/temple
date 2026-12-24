@@ -52,6 +52,7 @@ jobs:
         run: |
           HOST="https://github.com"
           git clone --depth 1 --branch n7.1 "$HOST/FFmpeg/FFmpeg.git" ffmpeg
+      
       - name: 改造 ffplay.c (纯音频 + 无参冷启动 + Stdin控制 + 单进程热切歌)
         working-directory: ./ffmpeg
         run: |
@@ -67,16 +68,8 @@ jobs:
           # 1. 禁用视频与窗口渲染（彻底脱离图形界面）
           code = code.replace('static int video_disable;', 'static int video_disable = 1;')
           code = code.replace('static int display_disable;', 'static int display_disable = 1;')
-          code = code.replace('flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;', 'flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;')
 
-          # 2. 允许无参冷启动（屏蔽未传文件名时打印帮助并退出的逻辑）
-          no_file_pattern = r'if\s*\(\s*!input_filename\s*\)\s*\{[\s\S]*?do_exit\s*\(\s*NULL\s*\)\s*;\s*\}'
-          if re.search(no_file_pattern, code):
-              code = re.sub(no_file_pattern, '/* allow empty startup */', code, count=1)
-          else:
-              print('WARNING: Could not find !input_filename exit block, check if empty startup works')
-
-          # 3. 改造 do_exit: 注入全局变量、JSON路径转义辅助函数并阻止进程退出
+          # 2. 改造 do_exit: 注入全局变量、JSON路径转义辅助函数并阻止进程退出
           do_exit_pattern = r'static\s+void\s+do_exit\s*\(\s*VideoState\s*\*\s*\w+\s*\)\s*\{'
           match_do_exit = re.search(do_exit_pattern, code)
           if not match_do_exit:
@@ -132,7 +125,7 @@ jobs:
               print('ERROR: Could not find end of do_exit function')
               sys.exit(1)
 
-          # 4. 注入独立 Stdin 控制线程
+          # 3. 注入独立 Stdin 控制线程
           stdin_thread_code = '''static int stdin_ctrl_thread(void *arg) {
               char buf[4096];
               setvbuf(stdout, NULL, _IONBF, 0);
@@ -163,7 +156,6 @@ jobs:
                   }
                   SDL_UnlockMutex(g_state_mutex);
               }
-              /* 若 Go 主进程意外崩溃导致 stdin 管道断开，自动退出守护进程防止僵尸进程 */
               SDL_LockMutex(g_state_mutex);
               g_quit_all = 1;
               if (g_cur_is) g_cur_is->abort_request = 1;
@@ -180,7 +172,7 @@ jobs:
               sys.exit(1)
           code = code[:match_rt.start()] + stdin_thread_code + code[match_rt.end():]
 
-          # 5. 进度输出与播放结束/错误事件通知
+          # 4. 进度输出与播放结束/错误事件通知
           progress_hook = '''    static double last_print = 0;
               double now = av_gettime_relative() / 1000000.0;
               if (!is->paused && now - last_print > 0.2) {
@@ -207,15 +199,46 @@ jobs:
               sys.exit(1)
           code = code.replace(target_sync, progress_hook, 1)
 
-          # 6. 改造 main() 入口实现单进程常驻循环
-          main_pattern = r'is\s*=\s*stream_open\s*\(\s*input_filename\s*,\s*file_iformat\s*\)\s*;[\s\S]*?event_loop\s*\(\s*is\s*\)\s*;[\s\S]*?/\*\s*never\s+returns\s*\*/[\s\S]*?return\s+0\s*;\s*\}'
-          match_main = re.search(main_pattern, code)
-          if not match_main:
-              print('ERROR: Could not find main tail pattern')
+          # 5. 直接从 int main( 整体重写主函数，彻底剔除窗口/Vulkan代码并消除括号匹配隐患
+          main_idx = code.find('int main(int argc, char **argv)')
+          if main_idx == -1:
+              print('ERROR: Could not find int main(')
               sys.exit(1)
 
-          main_replacement = '''{
+          clean_main = '''int main(int argc, char **argv)
+          {
+              int flags, ret;
+              VideoState *is;
               char current_file[4096] = {0};
+
+              init_dynload();
+
+              av_log_set_flags(AV_LOG_SKIP_REPEATED);
+              parse_loglevel(argc, argv, options);
+
+          #if CONFIG_AVDEVICE
+              avdevice_register_all();
+          #endif
+              avformat_network_init();
+
+              signal(SIGINT , sigterm_handler);
+              signal(SIGTERM, sigterm_handler);
+
+              show_banner(argc, argv, options);
+
+              ret = parse_options(NULL, argc, argv, options, opt_input_file);
+              if (ret < 0)
+                  exit(ret == AVERROR_EXIT ? 0 : 1);
+
+              flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;
+              if (SDL_Init(flags)) {
+                  av_log(NULL, AV_LOG_FATAL, "Could not initialize SDL - %s\\n", SDL_GetError());
+                  exit(1);
+              }
+
+              SDL_EventState(SDL_SYSWMEVENT, SDL_IGNORE);
+              SDL_EventState(SDL_USEREVENT, SDL_IGNORE);
+
               g_state_mutex = SDL_CreateMutex();
               SDL_CreateThread(stdin_ctrl_thread, "stdin_ctrl", NULL);
 
@@ -259,16 +282,21 @@ jobs:
                   }
                   SDL_UnlockMutex(g_state_mutex);
               }
+
+              SDL_Quit();
+              return 0;
           }
-          return 0;
-          }'''
-          code = code[:match_main.start()] + main_replacement + code[match_main.end():]
+          '''
+
+          code = code[:main_idx] + clean_main
+
           with open('fftools/ffplay.c', 'w', encoding='utf-8') as f:
               f.write(code)
-          print('=== 最终生成的 main 函数末尾预览 ===')
-          idx = code.find('int main(')
-          print(code[idx:])
+
+          print('Patch applied successfully')
           EOF
+
+      
       - name: 最小化裁剪并静态编译
         working-directory: ./ffmpeg
         run: |

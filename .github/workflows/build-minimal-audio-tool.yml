@@ -262,12 +262,11 @@ jobs:
           }
           return 0;
           }'''
-
           code = code[:match_main.start()] + main_replacement + code[match_main.end():]
-
-          with open('fftools/ffplay.c', 'w', encoding='utf-8') as f:
-              f.write(code)
-
+          
+          print('=== 最终生成的 main 函数末尾预览 ===')
+          lines = code.splitlines()
+          print('\n'.join(lines[-45:]))
           print('Patch applied successfully')
           EOF
       - name: 最小化裁剪并静态编译

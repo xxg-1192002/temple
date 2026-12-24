@@ -85,27 +85,35 @@ jobs:
           static int g_quit_all = 0;
 
           static void print_json_event_file(const char *ev, const char *path) {
-              if (g_print_mutex) SDL_LockMutex(g_print_mutex);
-              printf("{\\"event\\":\\"%s\\",\\"file\\":\\"", ev);
-              for (const char *p = path; *p; p++) {
-                  if (*p == '\\\\' || *p == '"') putchar('\\\\');
-                  putchar(*p);
+              char line[8192];
+              int pos = snprintf(line, sizeof(line), "{\\"event\\":\\"%s\\",\\"file\\":\\"", ev);
+              for (const char *p = path; *p && pos < (int)sizeof(line) - 6; p++) {
+                  if (*p == '\\\\' || *p == '"') {
+                      line[pos++] = '\\\\';
+                  }
+                  line[pos++] = *p;
               }
-              printf("\\"}\\n");
+              pos += snprintf(line + pos, sizeof(line) - pos, "\\"}\\n");
+              if (g_print_mutex) SDL_LockMutex(g_print_mutex);
+              fwrite(line, 1, pos, stdout);
               fflush(stdout);
               if (g_print_mutex) SDL_UnlockMutex(g_print_mutex);
           }
 
           static void print_json_simple(const char *json_str) {
+              char line[1024];
+              int len = snprintf(line, sizeof(line), "%s\\n", json_str);
               if (g_print_mutex) SDL_LockMutex(g_print_mutex);
-              printf("%s\\n", json_str);
+              fwrite(line, 1, len, stdout);
               fflush(stdout);
               if (g_print_mutex) SDL_UnlockMutex(g_print_mutex);
           }
 
           static void print_json_time(double clk) {
+              char line[128];
+              int len = snprintf(line, sizeof(line), "{\\"time\\":%.2f}\\n", clk);
               if (g_print_mutex) SDL_LockMutex(g_print_mutex);
-              printf("{\\"time\\":%.2f}\\n", clk);
+              fwrite(line, 1, len, stdout);
               fflush(stdout);
               if (g_print_mutex) SDL_UnlockMutex(g_print_mutex);
           }

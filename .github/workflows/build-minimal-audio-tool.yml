@@ -50,13 +50,12 @@ jobs:
 
       - name: 拉取 FFmpeg 7.1 源码
         run: |
-          REPO_URL="https://github.com/FFmpeg/FFmpeg.git"
+          REPO_URL="https://github.com"
           git clone --depth 1 --branch n7.1 "$REPO_URL" ffmpeg
-
-      - name: 改造 ffplay.c (纯音频 + Stdin控制 + 单进程热切歌)
+      - name: 改造 ffplay.c (纯音频 + 无参冷启动 + Stdin控制 + 单进程热切歌)
         working-directory: ./ffmpeg
         run: |
-          python3 -c "
+          python3 << 'EOF'
           import re
           import sys
 
@@ -65,21 +64,23 @@ jobs:
           with open('fftools/ffplay.c', 'r', encoding='utf-8') as f:
               code = f.read()
 
-          # 1. 禁用视频与窗口渲染
+          # 1. 禁用视频与窗口渲染（彻底脱离图形界面）
           code = code.replace('static int video_disable;', 'static int video_disable = 1;')
           code = code.replace('static int display_disable;', 'static int display_disable = 1;')
           code = code.replace('flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;', 'flags = SDL_INIT_AUDIO | SDL_INIT_TIMER;')
 
-          # 2. 改造 do_exit: 查找函数定义并插入全局变量
-          # 修正正则：使用 $ 和 $ 匹配圆括号，去除错误的 $ 锚点
-          do_exit_pattern = r'static\s+void\s+do_exit\s*$\s*VideoState\s*\*\s*\w+\s*$\s*\{'
-          match_do_exit = re.search(do_exit_pattern, code)
+          # 2. 允许无参冷启动（屏蔽未传文件名时打印帮助并退出的逻辑）
+          no_file_pattern = r'if\s*\(\s*!input_filename\s*\)\s*\{[\s\S]*?do_exit\s*\(\s*NULL\s*\)\s*;\s*\}'
+          if re.search(no_file_pattern, code):
+              code = re.sub(no_file_pattern, '/* allow empty startup */', code, count=1)
+          else:
+              print('WARNING: Could not find !input_filename exit block, check if empty startup works')
 
+          # 3. 改造 do_exit: 注入全局变量、JSON路径转义辅助函数并阻止进程退出
+          do_exit_pattern = r'static\s+void\s+do_exit\s*\(\s*VideoState\s*\*\s*\w+\s*\)\s*\{'
+          match_do_exit = re.search(do_exit_pattern, code)
           if not match_do_exit:
               print('ERROR: Could not find do_exit function definition')
-              idx = code.find('do_exit')
-              if idx != -1:
-                  print(f'Found do_exit at {idx}. Context:\n{code[idx-50:idx+200]}')
               sys.exit(1)
 
           global_vars = '''static VideoState *g_cur_is = NULL;
@@ -88,20 +89,24 @@ jobs:
           static int g_global_volume = SDL_MIX_MAXVOLUME;
           static int g_quit_all = 0;
 
+          static void print_json_event_file(const char *ev, const char *path) {
+              printf("{\\"event\\":\\"%s\\",\\"file\\":\\"", ev);
+              for (const char *p = path; *p; p++) {
+                  if (*p == '\\\\' || *p == '"') putchar('\\\\');
+                  putchar(*p);
+              }
+              printf("\\"}\\n");
+          }
+
           '''
 
           insert_pos = match_do_exit.start()
           code = code[:insert_pos] + global_vars + code[insert_pos:]
 
-          # 重新搜索以获取新位置
           match_do_exit_new = re.search(do_exit_pattern, code)
-          if not match_do_exit_new:
-              print('ERROR: do_exit disappeared after inserting globals')
-              sys.exit(1)
-
-          start_body = match_do_exit_new.end()
+          start_body = match_do_exit_new.end() - 1
           brace_count = 1
-          i = start_body
+          i = start_body + 1
           while i < len(code) and brace_count > 0:
               if code[i] == '{':
                   brace_count += 1
@@ -110,9 +115,8 @@ jobs:
               i += 1
 
           if brace_count == 0:
-              end_body = i - 1
-              new_body = '''
-          {
+              end_body = i
+              new_body = '''{
               if (g_state_mutex) {
                   SDL_LockMutex(g_state_mutex);
                   g_cur_is = NULL;
@@ -123,60 +127,67 @@ jobs:
               }
               return;
           }'''
-              code = code[:start_body] + new_body + code[end_body+1:]
+              code = code[:start_body] + new_body + code[end_body:]
           else:
               print('ERROR: Could not find end of do_exit function')
               sys.exit(1)
 
-          # 3. 注入独立 Stdin 控制线程
+          # 4. 注入独立 Stdin 控制线程
           stdin_thread_code = '''static int stdin_ctrl_thread(void *arg) {
               char buf[4096];
               setvbuf(stdout, NULL, _IONBF, 0);
               while (fgets(buf, sizeof(buf), stdin)) {
-                  buf[strcspn(buf, \"\\\\r\\\\n\")] = 0;
-                  if (buf[0] == '\\\\0') continue;
+                  buf[strcspn(buf, "\\r\\n")] = 0;
+                  if (buf[0] == '\\0') continue;
 
                   SDL_LockMutex(g_state_mutex);
-                  if (strncmp(buf, \"load \", 5) == 0) {
+                  if (strncmp(buf, "load ", 5) == 0) {
                       strncpy(g_next_file, buf + 5, sizeof(g_next_file) - 1);
-                      g_next_file[sizeof(g_next_file) - 1] = '\\\\0';
+                      g_next_file[sizeof(g_next_file) - 1] = '\\0';
                       if (g_cur_is) {
                           g_cur_is->abort_request = 1;
                       }
-                  } else if (strncmp(buf, \"pause\", 5) == 0) {
+                  } else if (strncmp(buf, "pause", 5) == 0) {
                       if (g_cur_is) toggle_pause(g_cur_is);
-                  } else if (strncmp(buf, \"seek \", 5) == 0) {
+                  } else if (strncmp(buf, "seek ", 5) == 0) {
                       if (g_cur_is) stream_seek(g_cur_is, (int64_t)(atof(buf + 5) * AV_TIME_BASE), 0, 0);
-                  } else if (strncmp(buf, \"vol \", 4) == 0) {
+                  } else if (strncmp(buf, "vol ", 4) == 0) {
                       g_global_volume = av_clip(atoi(buf + 4) * SDL_MIX_MAXVOLUME / 100, 0, SDL_MIX_MAXVOLUME);
                       if (g_cur_is) g_cur_is->audio_volume = g_global_volume;
-                  } else if (strncmp(buf, \"quit\", 4) == 0) {
+                  } else if (strncmp(buf, "quit", 4) == 0) {
                       g_quit_all = 1;
-                      g_next_file[0] = '\\\\0';
+                      g_next_file[0] = '\\0';
                       if (g_cur_is) g_cur_is->abort_request = 1;
                       SDL_UnlockMutex(g_state_mutex);
                       break;
                   }
                   SDL_UnlockMutex(g_state_mutex);
               }
+              /* 若 Go 主进程意外崩溃导致 stdin 管道断开，自动退出守护进程防止僵尸进程 */
+              SDL_LockMutex(g_state_mutex);
+              g_quit_all = 1;
+              if (g_cur_is) g_cur_is->abort_request = 1;
+              SDL_UnlockMutex(g_state_mutex);
               return 0;
           }
 
           static int read_thread(void *arg)'''
 
-          # 修正 read_thread 正则：正确转义圆括号
-          pattern_read_thread = r'static\s+int\s+read_thread\s*$\s*void\s*\*\s*arg\s*$'
+          pattern_read_thread = r'static\s+int\s+read_thread\s*\(\s*void\s*\*\s*arg\s*\)'
           match_rt = re.search(pattern_read_thread, code)
           if not match_rt:
               print('ERROR: Could not find read_thread')
               sys.exit(1)
           code = code[:match_rt.start()] + stdin_thread_code + code[match_rt.end():]
 
-          # 4. 进度输出与播放结束事件通知
+          # 5. 进度输出与播放结束/错误事件通知
           progress_hook = '''    static double last_print = 0;
               double now = av_gettime_relative() / 1000000.0;
               if (!is->paused && now - last_print > 0.2) {
-                  printf(\"{\\\\\"time\\\\\":%.2f}\\\\n\", get_master_clock(is));
+                  double clk = get_master_clock(is);
+                  if (!isnan(clk)) {
+                      printf("{\\"time\\":%.2f}\\n", clk);
+                  }
                   last_print = now;
               }
               if (is->abort_request) {
@@ -184,7 +195,7 @@ jobs:
                   return;
               }
               if (is->eof && is->audioq.nb_packets == 0 && !is->auddec.packet_pending) {
-                  printf(\"{\\\\\"event\\\\\":\\\\\"eof\\\\\"}\\\\n\");
+                  printf("{\\"event\\":\\"eof\\"}\\n");
                   do_exit(is);
                   return;
               }
@@ -196,33 +207,29 @@ jobs:
               sys.exit(1)
           code = code.replace(target_sync, progress_hook, 1)
 
-          # 5. 改造 main() 入口
-          # 修正 main 正则：正确转义圆括号
-          main_pattern = r'is\s*=\s*stream_open\s*$\s*input_filename\s*,\s*file_iformat\s*$\s*;[\s\S]*?event_loop\s*$\s*is\s*$\s*;[\s\S]*?/\*\s*never\s+returns\s*\*/[\s\S]*?return\s+0\s*;\s*\}'
+          # 6. 改造 main() 入口实现单进程常驻循环
+          main_pattern = r'is\s*=\s*stream_open\s*\(\s*input_filename\s*,\s*file_iformat\s*\)\s*;[\s\S]*?event_loop\s*\(\s*is\s*\)\s*;[\s\S]*?/\*\s*never\s+returns\s*\*/[\s\S]*?return\s+0\s*;\s*\}'
           match_main = re.search(main_pattern, code)
           if not match_main:
               print('ERROR: Could not find main tail pattern')
-              idx = code.find('event_loop(is)')
-              if idx != -1:
-                  print(f'Found event_loop at {idx}. Context:\n{code[idx-200:idx+500]}')
               sys.exit(1)
 
           main_replacement = '''{
               char current_file[4096] = {0};
               g_state_mutex = SDL_CreateMutex();
-              SDL_CreateThread(stdin_ctrl_thread, \"stdin_ctrl\", NULL);
+              SDL_CreateThread(stdin_ctrl_thread, "stdin_ctrl", NULL);
 
               if (input_filename) {
                   strncpy(current_file, input_filename, sizeof(current_file) - 1);
               }
 
               while (!g_quit_all) {
-                  if (current_file[0] == '\\\\0') {
+                  if (current_file[0] == '\\0') {
                       SDL_Delay(20);
                       SDL_LockMutex(g_state_mutex);
-                      if (g_next_file[0] != '\\\\0') {
+                      if (g_next_file[0] != '\\0') {
                           strcpy(current_file, g_next_file);
-                          g_next_file[0] = '\\\\0';
+                          g_next_file[0] = '\\0';
                       }
                       SDL_UnlockMutex(g_state_mutex);
                       continue;
@@ -230,8 +237,8 @@ jobs:
 
                   is = stream_open(current_file, file_iformat);
                   if (!is) {
-                      printf(\"{\\\\\"event\\\\\":\\\\\"error\\\\\",\\\\\"file\\\\\":\\\\\"%s\\\\\"}\\\\n\", current_file);
-                      current_file[0] = '\\\\0';
+                      print_json_event_file("error", current_file);
+                      current_file[0] = '\\0';
                       continue;
                   }
 
@@ -240,15 +247,15 @@ jobs:
                   g_cur_is = is;
                   SDL_UnlockMutex(g_state_mutex);
 
-                  printf(\"{\\\\\"event\\\\\":\\\\\"loaded\\\\\",\\\\\"file\\\\\":\\\\\"%s\\\\\"}\\\\n\", current_file);
+                  print_json_event_file("loaded", current_file);
                   event_loop(is);
 
                   SDL_LockMutex(g_state_mutex);
-                  if (g_next_file[0] != '\\\\0') {
+                  if (g_next_file[0] != '\\0') {
                       strcpy(current_file, g_next_file);
-                      g_next_file[0] = '\\\\0';
+                      g_next_file[0] = '\\0';
                   } else {
-                      current_file[0] = '\\\\0';
+                      current_file[0] = '\\0';
                   }
                   SDL_UnlockMutex(g_state_mutex);
               }
@@ -262,8 +269,7 @@ jobs:
               f.write(code)
 
           print('Patch applied successfully')
-          "
-
+          EOF
       - name: 最小化裁剪并静态编译
         working-directory: ./ffmpeg
         run: |
@@ -271,7 +277,7 @@ jobs:
             --prefix=$PWD/dist \
             --pkg-config-flags="--static" \
             --enable-static --disable-shared \
-            --extra-ldflags="-static" \
+            --extra-ldflags="-static -mconsole" \
             --disable-everything --disable-doc --disable-debug --disable-autodetect \
             --enable-ffmpeg --disable-ffprobe --enable-ffplay --enable-sdl2 \
             --enable-swscale --enable-avfilter \
@@ -281,10 +287,10 @@ jobs:
             --enable-demuxer=mp3,flac,aac,ogg,wav,mov,image2,mjpeg,png_pipe \
             --enable-muxer=mp3,flac,ogg,wav,mp4,ipod,adts,image2,mjpeg \
             --enable-parser=mpegaudio,flac,aac,opus,vorbis,mjpeg,png \
-            --enable-decoder=mp3,flac,aac,vorbis,opus,pcm_s16le,pcm_s24le,pcm_f32le \
-            --enable-filter=aresample,volume,anull \
-            --enable-swresample \
-            --enable-resample
+            --enable-decoder=mp3,flac,aac,vorbis,opus,pcm_s16le,pcm_s24le,pcm_f32le,mjpeg,png \
+            --enable-encoder=mjpeg,png \
+            --enable-filter=aresample,volume,anull,abuffer,abuffersink,aformat,anullsink \
+            --enable-swresample
           make -j$(nproc)
           make install
           strip dist/bin/ffplay.exe dist/bin/ffmpeg.exe

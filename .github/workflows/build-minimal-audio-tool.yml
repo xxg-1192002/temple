@@ -242,7 +242,7 @@ jobs:
               sys.exit(1)
           code = code.replace(target_sync, progress_hook, 1)
 
-          # 6. 整体重写 main() 主函数
+          # 6. 整体重写 main() 主函数（增加 SDL_FlushEvents 清空上一首歌残留事件）
           main_idx = code.find('int main(int argc, char **argv)')
           if main_idx == -1:
               print('ERROR: Could not find int main(')
@@ -301,6 +301,9 @@ jobs:
                       SDL_UnlockMutex(g_state_mutex);
                       continue;
                   }
+
+                  /* 清空上一首歌可能残留在 SDL 队列中的事件，防止误杀新歌 */
+                  SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
 
                   print_json_event_file("loaded", current_file);
                   is = stream_open(current_file, file_iformat);

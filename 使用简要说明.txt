@@ -1,0 +1,105 @@
+# ==============================================================================
+# 极简后台纯音频播放器 (ffplay.exe) & 元数据刮削封装工具 (ffmpeg.exe) 使用说明
+# ==============================================================================
+
+# ========================================
+# 1. 启动方式（支持“无参冷启动待命”或“带首曲启动”）
+# ========================================
+# • 无参冷启动待命模式（推荐，软件启动时直接拉起后台静默进程，不播放任何音频）：
+#   ./ffplay.exe -loglevel quiet
+# • 带首曲启动（启动后立即播放指定歌曲，播完后自动进入待命状态，不退出进程）：
+#   ./ffplay.exe -loglevel quiet song1.flac
+#
+# 【Go 后台无黑框启动规范（Windows）】
+#   cmd := exec.Command("./ffplay.exe", "-loglevel", "quiet")
+#   cmd.SysProcAttr = &syscall.SysProcAttr{
+#       HideWindow:    true,
+#       CreationFlags: 0x08000000, // CREATE_NO_WINDOW：彻底隐藏控制台窗口并保留管道通信
+#   }
+#   注：内置守护机制——当 Go 主进程退出或崩溃导致 Stdin 管道断开时，ffplay.exe 会自动退出，绝不残留僵尸进程。
+
+# ========================================
+# 2. Go 写入 Stdin 的控制指令集（每条指令必须以 \n 结尾）
+# ========================================
+# • load D:\Music\song2.mp3\n
+#   立即热切歌。瞬间打断当前播放、清理全局状态与残余事件并加载新音频。
+#   支持本地路径（MP3/FLAC/AAC/M4A/OGG/WAV）与 http/https 音频流；
+#   路径包含空格、中文或首尾带有双引号（如 load "D:\My Music\a.mp3"）均可自动兼容。
+# • pause\n
+#   暂停 / 恢复播放切换。
+# • seek 45.0\n
+#   跳转到指定秒数（浮点数）继续播放。
+# • vol 75\n
+#   设置全局音量（0~100）。切歌、报错跳过或自然连播后均自动继承该音量，无需重复发送。
+# • quit\n
+#   释放音频设备并彻底退出 ffplay.exe 进程。
+
+# ========================================
+# 3. Go 读取 Stdout 的 JSON 事件流（逐行输出，线程安全原子化）
+# ========================================
+# 所有路径中的反斜杠已自动转义为双反斜杠，可直接用 Go encoding/json 逐行反序列化：
+# • 开始加载：{"event":"loaded","file":"D:\\Music\\song2.mp3"}
+# • 播放进度：{"time":12.40}  （每 0.2 秒推送一次；暂停或待命时不输出，避免刷屏）
+# • 自然播完：{"event":"eof"}  （收到后进程保持待命，Go 端立刻发送下一首 load 指令即可无缝连播）
+# • 加载异常：{"event":"error","file":"D:\\Music\\bad.mp3"}
+#   （文件不存在、损坏或网络失败时触发；自动清理全局字典状态，进程不崩溃，收到后可直接发送下一首 load）
+
+# ========================================
+# 4. 元数据自动获取与无损写入（ffmpeg.exe）
+# ========================================
+# 【数据源建议（纯音频缺失标签时）】
+# • 文本标签（歌名/歌手/专辑）：MusicBrainz API（按文件名或音频时长检索，需带自定义 User-Agent）
+# • 高清专辑封面（JPG/PNG）：Cover Art Archive API（通过 MusicBrainz Release MBID 获取 front-500 封面）
+# • 逐行 LRC 时间轴歌词：LRCLIB API（GET https://lrclib.net/api/get 检索带时间戳歌词）
+#
+# 【MP3 格式：无损写入歌名、歌手、专辑与内嵌歌词】
+# ./ffmpeg.exe -y -i input.mp3 -c copy -id3v2_version 3 \
+#   -metadata title="歌名" -metadata artist="歌手" -metadata album="专辑" \
+#   -metadata lyrics="[00:01.00] 歌词内容..." output.mp3
+#
+# 【MP3 格式：同时写入标签与替换专辑封面（JPG/PNG）】
+# ./ffmpeg.exe -y -i input.mp3 -i cover.jpg -map 0:a -map 1:v -c copy -id3v2_version 3 \
+#   -metadata:s:v title="Album cover" -metadata:s:v comment="Cover (front)" \
+#   -metadata title="歌名" -metadata artist="歌手" -metadata album="专辑" output.mp3
+#
+# 【FLAC / M4A / OGG 格式：无损写入标签与嵌入封面（不加 id3v2_version）】
+# ./ffmpeg.exe -y -i input.flac -i cover.jpg -map 0:a -map 1:v -c copy \
+#   -disposition:v attached_pic \
+#   -metadata title="歌名" -metadata artist="歌手" -metadata album="专辑" \
+#   -metadata lyrics="[00:01.00] 歌词内容..." output.flac
+# ==============================================================================
+
+
+
+声纹识别的完整链路原理
+1. 本地提取声学指纹：调用开源命令行工具 fpcalc.exe，读取音频文件的前 120 秒波形，生成两项核心数据：音频精确总时长（duration） 和 压缩声纹字符串（fingerprint）。
+2. 云端声纹比对：将 duration 和 fingerprint 发送给 AcoustID API，服务器在千万级指纹库中检索，直接返回该歌曲的 歌名、歌手、专辑名 以及 MusicBrainz 唯一标识（MBID）。
+3. 补全封面与歌词：拿到 MBID 和标准歌名/歌手后，直接复用上一轮介绍的 Cover Art Archive 拉取封面、LRCLIB 拉取 LRC 歌词，最后交给你的 ffmpeg.exe 无损封装写入。
+---
+本地指纹提取工具：Chromaprint (fpcalc.exe)
+前往官方主页 AcoustID Chromaprint[] 下载 Windows 64位压缩包，解压后只需提取其中的单个独立可执行文件 fpcalc.exe
+• 调用方式与功能：
+执行命令：fpcalc.exe -json "D:\Music\未知曲目01.mp3"
+• 输出内容：
+工具会在几百毫秒内输出一段 JSON，包含两个字段：
+	• duration：音频精确秒数（整数，如 269）
+	• fingerprint：一长串 Base64 编码的声学特征哈希值
+
+云端声纹检索接口：AcoustID Web Service
+
+• 免费申请 Client Key：
+前往 AcoustID 开发者注册页，登录（支持 GitHub 账号一键登录）并填写应用名称，即可免费获得一个永久有效的 client API Key（个人与开源桌面工具完全免费）。
+• 检索接口地址：
+https://acoustid.org
+• 请求方式与核心参数（推荐用 POST 表单或 GET 请求，因指纹较长建议 POST）：
+	• client：你申请到的免费 API Key
+	• duration：fpcalc.exe 输出的音频秒数
+	• fingerprint：fpcalc.exe 输出的声纹字符串
+	• meta：指定需要返回的数据维度，固定传 recordings+releasegroups+compress（直接连带返回 MusicBrainz 的录音信息与专辑信息，省去再查一次 MusicBrainz 的步骤）
+• 返回结果提取：
+	• results.score：匹配可信度（0.0 ~ 1.0 之间，通常 > 0.8 即为高度准确匹配）
+	• results.recordings.title：识别出的标准歌名
+	• results.recordings.artists.name：识别出的标准歌手
+	• results.recordings.releasegroups.id：专辑组 ID（可直接用于请求 https://coverartarchive.org{id}/front-500 下载高清封面）
+• 使用限制：
+	• 官方限制频率为 每秒最多 3 次请求，并发量完全满足桌面端自动化刮削需求

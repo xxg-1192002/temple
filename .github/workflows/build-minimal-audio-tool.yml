@@ -65,7 +65,7 @@ jobs:
           with open('fftools/ffplay.c', 'r', encoding='utf-8') as f:
               code = f.read()
 
-          # 1. 禁用视频与窗口渲染（彻底脱离图形界面）
+          # 1. 禁用视频与窗口渲染
           code = code.replace('static int video_disable;', 'static int video_disable = 1;')
           code = code.replace('static int display_disable;', 'static int display_disable = 1;')
 
@@ -172,7 +172,20 @@ jobs:
               sys.exit(1)
           code = code[:match_rt.start()] + stdin_thread_code + code[match_rt.end():]
 
-          # 4. 进度输出与播放结束/错误事件通知
+          # 4. 修复 read_thread 失败时输出 error 事件，以及 event_loop 退出后立即 return 防止崩溃
+          fail_hook = ''' fail:
+              if (!is->abort_request && is->filename) {
+                  print_json_event_file("error", is->filename);
+              }'''
+          if ' fail:' in code:
+              code = code.replace(' fail:', fail_hook, 1)
+          else:
+              print('WARNING: Could not find fail: label in read_thread')
+
+          # 阻止 event_loop 在调用 do_exit(cur_stream) 后继续访问已被释放的 cur_stream
+          code = code.replace('do_exit(cur_stream);', 'do_exit(cur_stream); return;')
+
+          # 5. 进度输出与播放结束事件通知
           progress_hook = '''    static double last_print = 0;
               double now = av_gettime_relative() / 1000000.0;
               if (!is->paused && now - last_print > 0.2) {
@@ -199,7 +212,7 @@ jobs:
               sys.exit(1)
           code = code.replace(target_sync, progress_hook, 1)
 
-          # 5. 直接从 int main( 整体重写主函数，彻底剔除窗口/Vulkan代码并消除括号匹配隐患
+          # 6. 整体重写 main() 主函数
           main_idx = code.find('int main(int argc, char **argv)')
           if main_idx == -1:
               print('ERROR: Could not find int main(')
@@ -295,7 +308,6 @@ jobs:
 
           print('Patch applied successfully')
           EOF
-
       
       - name: 最小化裁剪并静态编译
         working-directory: ./ffmpeg
